@@ -127,6 +127,16 @@ def analyze_performance(attempts):
 
     return results
 
+
+def get_user_stats(user_id):
+    # 1-doc read of the nightly mart precompute (DE-6); None means no
+    # precompute yet (new user, or before the first nightly run) and
+    # tells the caller to fall back to the live scan.
+    doc = db.collection("user_stats").document(user_id).get()
+    if not doc.exists:
+        return None
+    return doc.to_dict().get("topics")
+
 # ------------------------
 # SCRUM-18 Logic
 # ------------------------
