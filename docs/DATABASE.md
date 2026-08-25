@@ -15,7 +15,8 @@
    - [rooms/members (subcollection)](#subcollection-roomsroomiidmembers)
    - [rooms/shared-documents (subcollection)](#subcollection-roomsroomiidshared-documents)
 5. [sessions](#4-sessions)
-6. [Collection Relationships](#collection-relationships)
+6. [user_stats](#5-user_stats)
+7. [Collection Relationships](#collection-relationships)
 
 ---
 
@@ -29,6 +30,7 @@
 | `rooms/{roomId}/members` | Subcollection — who belongs to a room and their role |
 | `rooms/{roomId}/shared-documents` | Subcollection — documents shared into a room |
 | `sessions` | A single Q&A, quiz, or summary session |
+| `user_stats` | Nightly-precomputed topic performance, reverse-ETL'd from BigQuery |
 
 ---
 
@@ -120,6 +122,31 @@
 | `summary` | `string` | AI-generated summary or transcript of the session |
 | `score` | `number \| null` | Quiz score (0–100); `null` for `qa` and `summary` sessions |
 | `weakTopics` | `string[]` | Topics the AI identified as needing more review |
+
+---
+
+## 5. `user_stats`
+
+**Path:** `user_stats/{uid}`
+**Purpose:** Per-user topic performance, rebuilt nightly by the
+`/internal/jobs/refresh-user-stats` job (DE-6) from the BigQuery
+`mart.user_topic_performance` mart — see `backend/warehouse/README.md`.
+`GET /api/progress/weak-topics` reads this doc (1 read) instead of
+scanning all of a user's `quiz_attempts`; it falls back to the live
+scan when the doc doesn't exist yet (new user, or before the first
+nightly run).
+
+| Field | Type | Description |
+|---|---|---|
+| `topics` | `array` | `{topic, average_score, is_weak}` per topic the user has attempted — same shape `analyze_performance()` returns |
+| `updated_at` | `timestamp` | When the nightly job last wrote this doc (server timestamp) |
+| `source` | `string` | Always `"mart.user_topic_performance"` — provenance for debugging |
+
+Written only by the nightly job via the Admin SDK, which bypasses
+Security Rules entirely (see `backend/security/firebase_admin_config.py`).
+No client ever reads or writes this collection directly, and
+`firestore.rules` needs no change for it: the rules file has no match
+block here and denies by default.
 
 ---
 
