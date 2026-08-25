@@ -9,6 +9,9 @@ google-cloud-tasks>=2.16.0
 # Direct: tasks.py imports it for OIDC verification (was transitive,
 # via firebase-admin) — same precedent as promoting pydantic in DE-1.
 google-auth>=2.0
+# Lazy-imported by the nightly mart job (jobs.py) — kept out of DE-5
+# on purpose; this is the ticket that actually needs it.
+google-cloud-bigquery>=3.25.0
 
 # Anthropic
 anthropic>=0.40.0
