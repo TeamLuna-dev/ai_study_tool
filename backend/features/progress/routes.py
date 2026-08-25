@@ -9,6 +9,7 @@ from .services import (
     get_study_summary,
     get_quiz_attempts,
     get_quiz_attempt_by_id,
+    get_user_stats,
 )
 
 progress_bp = Blueprint("progress_bp", __name__)
@@ -119,6 +120,13 @@ def weak_topics():
     if auth_error:
         return jsonify({"error": auth_error}), 401
 
+    # Fast path: 1-doc read of the nightly mart precompute (DE-6)
+    stats = get_user_stats(uid)
+    if stats is not None:
+        return jsonify(stats)
+
+    # Fallback: no precompute yet (new user / before the first nightly
+    # run) — the full collection scan this ticket exists to avoid.
     attempts = db.collection("quiz_attempts").where("user_id", "==", uid).stream()
     attempts_list = [doc.to_dict() for doc in attempts]
     result = analyze_performance(attempts_list)
