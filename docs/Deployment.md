@@ -242,6 +242,42 @@ Full runbook, dataset layout, reconciliation query, and design rationale
 
 ---
 
+## Nightly analytics job (user stats)
+
+`/api/progress/weak-topics` used to scan a user's entire `quiz_attempts`
+collection on every request. A Cloud Scheduler job now runs nightly,
+gated on data quality: (1) run `backend/warehouse/dq_assertions.sql` +
+a Firestore-vs-staging row-parity check — any failure aborts before
+anything is written, so the last good mart and `user_stats` docs stay
+live; (2) rebuild `mart.user_topic_performance`; (3) reverse-ETL each
+user's rows into Firestore `user_stats/{uid}`. The endpoint then does
+one document read instead of a full collection scan, falling back to
+the old live scan only when a user has no precompute yet (see
+`docs/de.phase2.md` D4 and `backend/warehouse/README.md`).
+
+Run once (idempotent — safe to re-run):
+
+```bash
+bash infra/setup_scheduler.sh
+```
+
+Manual trigger (does not wait for 03:00 America/Chicago):
+
+```bash
+gcloud scheduler jobs run refresh-user-stats --location=us-central1
+```
+
+**`/internal/jobs/*` is NOT proxied by docent.study** — same rule as
+the task queue above; verify against the `*.run.app` URL directly. An
+unauthenticated check should return 403:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -X POST \
+  https://ai-tutor-backend-285361659733.us-central1.run.app/internal/jobs/refresh-user-stats
+```
+
+---
+
 ## Environment variables
 
 ### Frontend (`.env` or `.env.production.local`)
@@ -604,7 +640,13 @@ If the project somehow disappears and you need to recreate everything:
    ```bash
    bash infra/setup_queue.sh
    ```
-6. Initial backend deploy (full env vars):
+6. Cloud Scheduler job for the nightly mart + reverse-ETL (run once; no
+   `bq mk` needed — the mart dataset/table materialize on the job's
+   first run):
+   ```bash
+   bash infra/setup_scheduler.sh
+   ```
+7. Initial backend deploy (full env vars):
    ```bash
    gcloud run deploy ai-tutor-backend \
      --source backend --region us-central1 --allow-unauthenticated \
@@ -620,7 +662,7 @@ If the project somehow disappears and you need to recreate everything:
      ...,FRONTEND_URL=https://aitutorproject-197c3.web.app"
 -->
 
-7. Frontend deploy:
+8. Frontend deploy:
    ```bash
    npm run build && firebase deploy --only hosting
    ```
@@ -634,3 +676,4 @@ If the project somehow disappears and you need to recreate everything:
 | 2026-04-20 | Initial migration from DigitalOcean App Platform to Firebase Hosting + Cloud Run | Christian |
 | 2026-08-04 | DE-3: document ingestion moved from in-process threads to a Cloud Tasks queue (`TASKS_QUEUE`, `infra/setup_queue.sh`) | Christian |
 | 2026-08-13 | DE-5: quiz_attempts CDC → BigQuery via extension (`firebase.json` extensions block, `backend/warehouse/`) | Christian |
+| 2026-08-19 | DE-6: quality-gated topic mart + nightly reverse-ETL to user_stats (`infra/setup_scheduler.sh`, `/internal/jobs`) | Christian |

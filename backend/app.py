@@ -98,6 +98,15 @@ def create_app():
     except Exception as e:
         print("Tasks feature failed to load:", e)
 
+    try:
+        # Same /internal rationale as tasks_bp above — Cloud Scheduler's
+        # OIDC token is the gate, not network placement.
+        from features.progress.jobs import jobs_bp
+        app.register_blueprint(jobs_bp, url_prefix="/internal/jobs")
+        print("Jobs feature loaded")
+    except Exception as e:
+        print("Jobs feature failed to load:", e)
+
     return app
 
     

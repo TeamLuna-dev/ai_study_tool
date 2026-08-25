@@ -1,8 +1,11 @@
 # Warehouse (`backend/warehouse/`)
 
-BigQuery-side artifacts for the data platform (`docs/de.phase2.md` D3, D6).
-This directory ships **SQL only** — no Python or JS. DE-6 adds the mart and
-DQ assertions here; this file covers DE-5's CDC layer.
+BigQuery-side artifacts for the data platform (`docs/de.phase2.md` D3, D4,
+D6). This directory ships **SQL only** — no Python or JS; the job that
+executes it (`backend/features/progress/jobs.py`) lives with the feature
+it serves. DE-5 built the CDC staging layer; DE-6 adds the mart, DQ
+assertions, and reverse-ETL to Firestore on top of it. Both are covered
+below.
 
 ## Why CDC, not dual-writes
 
@@ -25,7 +28,9 @@ copy that can always be rebuilt from it (see "Recreate from zero" below).
 |---|---|---|---|
 | `firestore_export.quiz_attempts_raw_changelog` | extension | one row per Firestore write (CREATE/UPDATE/DELETE/IMPORT), append-only, day-partitioned on `timestamp`, clustered by `document_id` | the two views below |
 | `firestore_export.quiz_attempts_raw_latest` | extension | auto-generated, untyped "current state" view; kept because it's free, not otherwise used | ad-hoc debugging only |
-| `firestore_export.v_quiz_attempts` | authored, `staging_quiz_attempts.sql` | JSON → typed columns, CDC dedup (latest write per `document_id` wins), deletes filtered out | DE-6's mart |
+| `firestore_export.v_quiz_attempts` | authored, `staging_quiz_attempts.sql` | JSON → typed columns, CDC dedup (latest write per `document_id` wins), deletes filtered out | `dq_assertions.sql`, the mart |
+| `dq_assertions.sql` | authored — a gate query, not a stored object | three assertions over `v_quiz_attempts`: null keys, `percentage` bounds, duplicate `attempt_id`s | the nightly job's DQ gate (aborts the publish on any `failing_rows > 0`) |
+| `mart.user_topic_performance` | authored, `mart_user_topic_performance.sql` | nightly job (`features/progress/jobs.py`), `CREATE OR REPLACE`, clustered by `user_id` | the job's reverse-ETL step |
 
 ## Recreate from zero
 
@@ -162,6 +167,57 @@ runs the `2026-07-31` backend image, which predates DE-1 and still contains
 the `ANALYTICS_URL = http://127.0.0.1:5000/...` self-call bug, so scored
 quizzes never reach Firestore at all. Re-run this check after the backend
 deploy; nothing in DE-5 changes.
+
+## Mart + DQ gates (DE-6)
+
+`features/progress/jobs.py` runs nightly (Cloud Scheduler, 03:00
+America/Chicago; `infra/setup_scheduler.sh`), OIDC-gated the same way
+`features/upload/tasks.py` gates Cloud Tasks deliveries:
+
+1. **DQ gate.** `dq_assertions.sql` (null keys, `percentage` bounds,
+   duplicate `attempt_id`s) plus a Firestore-vs-staging row-parity
+   check the job runs in Python (`reconcile_quiz_attempts.sql` for the
+   staging side — SQL alone can't reach Firestore). Any failure prints
+   one `event_type=user_stats_refresh_failed` ERROR line and returns
+   500. **Nothing about this is a snapshot/rollback — the gate *is*
+   the ordering.** Assertions run before `CREATE OR REPLACE`, and the
+   reverse-ETL write only runs after that succeeds, so "fail the
+   publish, keep last good" falls out of sequencing alone.
+2. **Rebuild the mart.** `mart_user_topic_performance.sql` aggregates
+   `v_quiz_attempts` into one row per `(user_id, topic)`: `attempts`,
+   `avg_pct`, `last_attempt_at`, `is_weak`.
+3. **Reverse-ETL.** Per-user rows are written to Firestore
+   `user_stats/{uid}` as `{"topics": [{"topic", "average_score",
+   "is_weak"}, ...], "updated_at", "source"}` — a full replace
+   (`batch.set`, not merge), so a topic with zero remaining attempts
+   disappears instead of lingering. Users no longer present in the
+   mart have their `user_stats` doc deleted in the same run, for the
+   same reason.
+
+**The weak threshold must stay in sync.** `avg_pct` is
+`ROUND(AVG(percentage), 2)` and `is_weak` compares the *unrounded*
+average against `70` — both mirror `WEAK_THRESHOLD` and
+`analyze_performance()` in `backend/features/progress/services.py`
+exactly. `GET /api/progress/weak-topics` serves whichever path ran
+(mart-backed doc, or the live-scan fallback when the doc is absent),
+so a threshold or rounding drift between the two would make the
+dashboard disagree with itself depending on which path answered —
+comment the coupling wherever either value is changed.
+
+**Clustered by `user_id`, not day-partitioned**, despite
+`docs/de.phase2.md` §D5 saying "day-partitioned and clustered by
+`user_id`" for the mart layer generically. A nightly `CREATE OR
+REPLACE` rebuild of a small aggregate gets no pruning benefit from a
+partition column, and a partition spec is one more property that can
+never change after creation — not worth taking on for zero benefit.
+Flagging the wording nit here (second one, after DE-5's clustering
+nit above) rather than editing de.phase2.md after the fact.
+
+**Freshness is nightly, on purpose.** `user_stats` updates once a
+night; a quiz scored today does not move the dashboard until the next
+run. This is the documented D4 tradeoff (update-on-write is a named
+follow-up, not built), not a bug — and the fallback means a brand-new
+user still sees correct data immediately, just unaggregated.
 
 ## Design notes
 
