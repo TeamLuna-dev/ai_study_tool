@@ -10,6 +10,7 @@ from flask import Flask
 from unittest.mock import patch
 
 from features.progress.routes import progress_bp
+from features.progress.services import get_user_stats as service_get_user_stats
 
 
 @pytest.fixture
@@ -83,16 +84,46 @@ def test_quiz_attempts_list_uses_token_uid(mock_auth, mock_get, client):
     assert mock_get.call_args.args[0] == "user-abc"
 
 
+@patch("features.progress.routes.get_user_stats")
 @patch("features.progress.routes.db")
 @patch("features.progress.routes.verify_firebase_token")
-def test_weak_topics_uses_token_uid(mock_auth, mock_db, client):
+def test_weak_topics_uses_token_uid(mock_auth, mock_db, mock_get_stats, client):
     mock_auth.return_value = ("user-abc", None)
+    # No precompute yet (DE-6) — must patch this explicitly, or the real
+    # get_user_stats runs against services.py's OWN db import, which
+    # this test does not mock (see test_jobs.py TRAP C).
+    mock_get_stats.return_value = None
     mock_db.collection.return_value.where.return_value.stream.return_value = []
 
     res = client.get("/api/progress/weak-topics")
 
     assert res.status_code == 200
     mock_db.collection.return_value.where.assert_called_once_with("user_id", "==", "user-abc")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# (e) DE-6: weak-topics serves the nightly precompute (1 read), falling
+# back to the live scan above only when it's absent
+# ═══════════════════════════════════════════════════════════════════════════
+
+@patch("features.progress.routes.get_user_stats")
+@patch("features.progress.routes.db")
+@patch("features.progress.routes.verify_firebase_token")
+def test_weak_topics_serves_precomputed_stats_without_scanning(
+    mock_auth, mock_db, mock_get_stats, client
+):
+    mock_auth.return_value = ("user-abc", None)
+    mock_get_stats.return_value = [
+        {"topic": "Math", "average_score": 80.0, "is_weak": False},
+    ]
+
+    res = client.get("/api/progress/weak-topics")
+
+    assert res.status_code == 200
+    assert res.json == [{"topic": "Math", "average_score": 80.0, "is_weak": False}]
+    # This IS the N->1 read-count claim: the fast path never touches
+    # the quiz_attempts collection at all.
+    mock_db.collection.assert_not_called()
 
 
 @patch("features.progress.routes.db")
@@ -167,3 +198,34 @@ def test_single_attempt_wrong_owner_returns_404(mock_auth, mock_get, client):
 def test_health_requires_no_token(client):
     res = client.get("/api/progress/health")
     assert res.status_code == 200
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# (g) DE-6: get_user_stats service unit — the 1-doc read backing (e)/(f)
+# ═══════════════════════════════════════════════════════════════════════════
+
+@patch("features.progress.services.db")
+def test_get_user_stats_missing_doc_returns_none(mock_db):
+    mock_doc = mock_db.collection.return_value.document.return_value.get.return_value
+    mock_doc.exists = False
+
+    assert service_get_user_stats("user-abc") is None
+
+
+@patch("features.progress.services.db")
+def test_get_user_stats_doc_without_topics_returns_none(mock_db):
+    mock_doc = mock_db.collection.return_value.document.return_value.get.return_value
+    mock_doc.exists = True
+    mock_doc.to_dict.return_value = {"updated_at": "2026-08-19"}  # no "topics" key
+
+    assert service_get_user_stats("user-abc") is None
+
+
+@patch("features.progress.services.db")
+def test_get_user_stats_well_formed_doc_returns_topics(mock_db):
+    mock_doc = mock_db.collection.return_value.document.return_value.get.return_value
+    mock_doc.exists = True
+    topics = [{"topic": "Math", "average_score": 80.0, "is_weak": False}]
+    mock_doc.to_dict.return_value = {"topics": topics}
+
+    assert service_get_user_stats("user-abc") == topics
