@@ -178,13 +178,25 @@ bash infra/setup_queue.sh
 Then point the backend at it:
 
 ```bash
-gcloud run services update ai-tutor-backend --region us-central1 \
-  --update-env-vars "TASKS_QUEUE=process-document"
+bash infra/enable_queue.sh
 ```
 
-`TASKS_QUEUE` unset ⇒ the backend falls back to an in-process thread
-(today's behavior) — so deploy ordering across the script, the env var,
-and a backend redeploy is forgiving; there's no outage window to sequence.
+Finally — **not optional** — prove both landed:
+
+```bash
+bash infra/verify_ingestion_wiring.sh
+```
+
+`TASKS_QUEUE` unset ⇒ the backend falls back to an in-process thread,
+so deploy ordering across the three steps is forgiving; there's no
+outage window to sequence. That forgiving fallback is also why this
+must be verified rather than assumed: when these two steps were
+skipped on 2026-08-04, nothing failed loudly. Uploads returned 201,
+the changelog recorded success, and the thread quietly ran on
+post-response CPU until Cloud Run throttled it — stranding documents
+in `extracting` for six weeks. `verify_ingestion_wiring.sh` is the
+control that closes that gap; it exits non-zero when the wiring is
+incomplete.
 
 **`/internal/tasks/*` is NOT proxied by docent.study** — `firebase.json`
 rewrites only `/api/**`, so the task endpoint is unreachable through the
@@ -674,6 +686,7 @@ If the project somehow disappears and you need to recreate everything:
 | Date | Change | Author |
 |---|---|---|
 | 2026-04-20 | Initial migration from DigitalOcean App Platform to Firebase Hosting + Cloud Run | Christian |
-| 2026-08-04 | DE-3: document ingestion moved from in-process threads to a Cloud Tasks queue (`TASKS_QUEUE`, `infra/setup_queue.sh`) | Christian |
+| 2026-08-04 | DE-3: queue-backed ingestion **code** merged (`features/upload/tasks.py`, `infra/setup_queue.sh`). Corrected 2026-09-15: the queue was never created and `TASKS_QUEUE` was never set, so production continued running the in-process thread fallback — this entry previously described the cutover as complete | Christian |
 | 2026-08-13 | DE-5: quiz_attempts CDC → BigQuery via extension (`firebase.json` extensions block, `backend/warehouse/`) | Christian |
 | 2026-08-19 | DE-6: quality-gated topic mart + nightly reverse-ETL to user_stats (`infra/setup_scheduler.sh`, `/internal/jobs`) | Christian |
+| 2026-09-15 | DE-3 cutover gap found and closed: `infra/enable_queue.sh` (scripts the skipped manual step), `infra/verify_ingestion_wiring.sh` (wiring assertions, CI-able), `backend/tools/redrive_stranded.py` (drains docs stranded by the fallback) | Christian |
