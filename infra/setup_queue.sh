@@ -28,7 +28,7 @@ gcloud tasks queues describe "$QUEUE" --location="$REGION" >/dev/null 2>&1 \
 # TASKS_MAX_ATTEMPTS default (5) — the handler's final-attempt detection
 # depends on the two agreeing.
 gcloud tasks queues update "$QUEUE" --location="$REGION" \
-  --max-attempts=5 --min-backoff=10s --max-backoff=300s --max-doubling=3 \
+  --max-attempts=5 --min-backoff=10s --max-backoff=300s --max-doublings=3 \
   --max-concurrent-dispatches=5 --max-dispatches-per-second=5
 # max-concurrent/dispatches-per-second bound pressure on the embedding
 # APIs (OpenAI, Unstructured) the pipeline calls per task.
