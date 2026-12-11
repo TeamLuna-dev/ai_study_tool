@@ -20,6 +20,12 @@ return their terminal-or-transient outcome ("ready" | "pending_review" |
 "error") instead of None, so the task handler can decide whether to retry —
 see TRAP D in docs/de.phase3.md: this pipeline never raises on its own
 failures, so detection has to happen on the return value.
+
+Every invocation is one PipelineRun (DE-4 / D8): each stage is timed and
+logged as it closes, and one pipeline_runs record is written at the
+terminal outcome. finish() is ALWAYS called after a stage block has
+closed — a return expression is evaluated before __exit__, so a finish()
+inside a `with run.stage(...)` body silently drops the dying stage.
 """
 
 import os
@@ -51,6 +57,11 @@ from features.upload.firebase_storage import (
     store_document_topic,
 )
 from features.upload.transcriber import transcribe
+from embeddings.quality import validate_chunks
+from observability.lineage import PipelineRun
+from observability.logging_config import get_logger
+
+log = get_logger(__name__)
 
 IMAGE_MIME_TYPES = {"image/jpeg", "image/png"}
 AUDIO_MIME_TYPES = {"audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/wav"}
@@ -65,6 +76,17 @@ AUDIO_SUFFIXES = {
 }
 
 LOW_CONFIDENCE_THRESHOLD = 0.70
+
+# Enough violations to diagnose the batch without an unbounded message.
+MAX_REPORTED_VIOLATIONS = 5
+
+
+def _quality_message(violations: list) -> str:
+    """Joins DQ violations into one capped, countable error message."""
+    shown = "; ".join(violations[:MAX_REPORTED_VIOLATIONS])
+    if len(violations) > MAX_REPORTED_VIOLATIONS:
+        shown += f"; … and {len(violations) - MAX_REPORTED_VIOLATIONS} more"
+    return f"Quality gate failed ({len(violations)} violation(s)): {shown}"
 
 
 def _mean_confidence(chunks: list) -> float:
@@ -82,6 +104,8 @@ def process_document(
     file_name: str,
     doc_id: str,
     mimetype: str = "application/pdf",
+    trigger: str = "upload",
+    attempt: int = 0,
 ) -> str:
     """
     Full pipeline: raw file bytes → chunks → embeddings → Qdrant → Firestore.
@@ -97,142 +121,183 @@ def process_document(
         doc_id:     Firestore document ID to update throughout processing.
         mimetype:   "application/pdf", an IMAGE_MIME_TYPES entry, or an
                     AUDIO_MIME_TYPES entry; anything else is rejected.
+        trigger:    Lineage trigger — an ALLOWED_TRIGGERS value.
+        attempt:    PRIOR delivery attempts; 0 on first delivery.
 
     Returns:
         "ready" | "pending_review" | "error" — never raises on a pipeline
         failure (each stage catches its own exceptions and records them
         via mark_document_error); the return value is the only signal.
     """
+    run = PipelineRun(doc_id, file_name, trigger, attempt)
+
     is_supported = (
         mimetype == "application/pdf"
         or mimetype in IMAGE_MIME_TYPES
         or mimetype in AUDIO_MIME_TYPES
     )
     if not is_supported:
-        mark_document_error(
-            doc_id,
-            stage="extraction",
-            message=f"Unsupported file type: {mimetype}.",
-        )
-        return "error"
+        message = f"Unsupported file type: {mimetype}."
+        mark_document_error(doc_id, stage="extraction", message=message)
+        # A rejected type is still a real attempt — it gets a record.
+        return run.finish("error", error_stage="extraction", error_message=message)
 
-    # Stage 1: Extraction
+    # ── Stage 1: Extraction ───────────────────────────────────────────────
+    # `early` carries an outcome OUT of the stage block. finish() is never
+    # called inside one: the return expression would be evaluated before
+    # __exit__, dropping the stage the run died in.
     update_document_status(doc_id, "extracting")
-    try:
-        if mimetype in IMAGE_MIME_TYPES:
-            # ── Image path: OCR via Google Vision API ─────────────────────
-            print(f"[PIPELINE] Running OCR on '{file_name}' …")
-            chunks = extract_text_from_image(file_bytes, mimetype)
+    chunks = None
+    early = None
 
-            if not chunks:
-                mark_document_error(
-                    doc_id,
-                    stage="extraction",
-                    message="No text could be extracted from the image.",
-                )
-                return "error"
+    with run.stage("extracting"):
+        try:
+            if mimetype in IMAGE_MIME_TYPES:
+                # ── Image path: OCR via Google Vision API ─────────────────
+                run.log("INFO", f"Running OCR on '{file_name}'")
+                chunks = extract_text_from_image(file_bytes, mimetype)
 
-            # Write combined text to Firestore and wait for user confirmation.
-            # Embedding happens in process_confirmed_ocr_text() once confirmed.
-            ocr_text = "\n\n".join(c["text"] for c in chunks)
-            store_ocr_text(doc_id, ocr_text)
+                if not chunks:
+                    message = "No text could be extracted from the image."
+                    mark_document_error(doc_id, stage="extraction", message=message)
+                    early = ("error", "extraction", message)
+                else:
+                    # Write combined text to Firestore and wait for user
+                    # confirmation. Embedding happens in
+                    # process_confirmed_ocr_text() once confirmed.
+                    ocr_text = "\n\n".join(c["text"] for c in chunks)
+                    store_ocr_text(doc_id, ocr_text)
 
-            avg_conf = _mean_confidence(chunks)
-            extra = None
-            if avg_conf < LOW_CONFIDENCE_THRESHOLD:
-                extra = {
-                    "ocr_warning": (
-                        f"Low OCR confidence ({avg_conf:.0%}). "
-                        "The extracted text may contain errors — review carefully before confirming."
-                    )
-                }
-            update_document_status(doc_id, "pending_review", extra)
-            print(f"[PIPELINE] OCR complete for '{file_name}' — awaiting user review.")
-            return "pending_review"
+                    avg_conf = _mean_confidence(chunks)
+                    extra = None
+                    if avg_conf < LOW_CONFIDENCE_THRESHOLD:
+                        extra = {
+                            "ocr_warning": (
+                                f"Low OCR confidence ({avg_conf:.0%}). "
+                                "The extracted text may contain errors — review carefully before confirming."
+                            )
+                        }
+                    update_document_status(doc_id, "pending_review", extra)
+                    run.log("INFO", f"OCR complete for '{file_name}' — awaiting review")
+                    early = ("pending_review", None, None)
 
-        elif mimetype in AUDIO_MIME_TYPES:
-            # ── Audio path: transcription via configured provider ──────────
-            print(f"[PIPELINE] Transcribing '{file_name}' …")
-            suffix = AUDIO_SUFFIXES.get(mimetype, ".mp3")
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                tmp.write(file_bytes)
-                tmp_path = tmp.name
+            elif mimetype in AUDIO_MIME_TYPES:
+                # ── Audio path: transcription via configured provider ─────
+                run.log("INFO", f"Transcribing '{file_name}'")
+                suffix = AUDIO_SUFFIXES.get(mimetype, ".mp3")
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                    tmp.write(file_bytes)
+                    tmp_path = tmp.name
 
-            try:
-                transcript = transcribe(tmp_path)
-            finally:
-                os.unlink(tmp_path)
+                try:
+                    transcript = transcribe(tmp_path)
+                finally:
+                    os.unlink(tmp_path)
 
-            if not transcript or not transcript.strip():
-                mark_document_error(
-                    doc_id,
-                    stage="extraction",
-                    message="No speech could be transcribed from the audio.",
-                )
-                return "error"
+                if not transcript or not transcript.strip():
+                    message = "No speech could be transcribed from the audio."
+                    mark_document_error(doc_id, stage="extraction", message=message)
+                    early = ("error", "extraction", message)
+                else:
+                    # Same field/status OCR text uses — audio is "just text"
+                    # from here on, so embedding/summarizer/quiz need zero
+                    # changes.
+                    store_ocr_text(doc_id, transcript)
+                    update_document_status(doc_id, "pending_review")
+                    run.log("INFO", f"Transcription complete for '{file_name}' — awaiting review")
+                    early = ("pending_review", None, None)
 
-            # Same field/status OCR text uses — audio is "just text" from
-            # here on, so embedding/summarizer/quiz need zero changes.
-            store_ocr_text(doc_id, transcript)
-            update_document_status(doc_id, "pending_review")
-            print(f"[PIPELINE] Transcription complete for '{file_name}' — awaiting user review.")
-            return "pending_review"
+            else:
+                # ── PDF path: chunk via Unstructured API ──────────────────
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                    tmp.write(file_bytes)
+                    tmp_path = tmp.name
 
-        else:
-            # ── PDF path: chunk via Unstructured API ──────────────────────
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-                tmp.write(file_bytes)
-                tmp_path = tmp.name
+                try:
+                    run.log("INFO", f"Extracting '{file_name}'")
+                    chunks = chunk_pdf(tmp_path)
+                finally:
+                    os.unlink(tmp_path)
 
-            try:
-                print(f"[PIPELINE] Extracting '{file_name}' …")
-                chunks = chunk_pdf(tmp_path)
-            finally:
-                os.unlink(tmp_path)
+                # Belongs to the PDF branch — the earlier dedent only
+                # worked because image/audio returned before reaching it.
+                if not chunks:
+                    message = "No text could be extracted. The PDF may be image-based or empty."
+                    mark_document_error(doc_id, stage="extraction", message=message)
+                    early = ("error", "extraction", message)
 
-        if not chunks:
-                mark_document_error(
-                    doc_id,
-                    stage="extraction",
-                    message="No text could be extracted. The PDF may be image-based or empty.",
-                )
-                return "error"
+        except Exception as exc:
+            run.log("ERROR", f"Extraction failed for '{file_name}': {exc}")
+            mark_document_error(doc_id, stage="extraction", message=str(exc))
+            early = ("error", "extraction", str(exc))
 
-    except Exception as exc:
-        print(f"[PIPELINE] Extraction failed for '{file_name}': {exc}")
-        mark_document_error(doc_id, stage="extraction", message=str(exc))
-        return "error"
+    if early:
+        outcome, error_stage, error_message = early
+        return run.finish(outcome, error_stage=error_stage, error_message=error_message)
 
-    # Stage 2: Embedding
+    # ── Stage 2: Embedding ────────────────────────────────────────────────
     update_document_status(doc_id, "embedding")
-    try:
-        print(f"[PIPELINE] Embedding {len(chunks)} chunks ...")
-        chunks = embed_chunks(chunks)
+    early = None
 
-    except Exception as exc:
-        print(f"[PIPELINE] Embedding failed for '{file_name}': {exc}")
-        mark_document_error(doc_id, stage="embedding", message=str(exc))
-        return "error"
+    with run.stage("embedding"):
+        try:
+            run.log("INFO", f"Embedding {len(chunks)} chunks")
+            chunks = embed_chunks(chunks)
 
-    # Stage 3: Storage
-    update_document_status(doc_id, "storing")
-    try:
-        print(f"[PIPELINE] Storing embeddings in Qdrant ...")
-        vector_ids = store_embeddings(
-            chunks,
-            uid=uid,
-            file_name=file_name,
-            doc_id=doc_id,
+        except Exception as exc:
+            run.log("ERROR", f"Embedding failed for '{file_name}': {exc}")
+            mark_document_error(doc_id, stage="embedding", message=str(exc))
+            early = ("error", "embedding", str(exc))
+
+    if early:
+        outcome, error_stage, error_message = early
+        return run.finish(outcome, error_stage=error_stage, error_message=error_message)
+
+    # ── Quality gate (D7): nothing reaches Qdrant unvalidated ─────────────
+    violations = validate_chunks(chunks)
+    if violations:
+        message = _quality_message(violations)
+        run.log("ERROR", f"Quality gate failed for '{file_name}'", violations=len(violations))
+        mark_document_error(doc_id, stage="quality", message=message)
+        return run.finish(
+            "error",
+            chunk_count=len(chunks),
+            error_stage="quality",
+            error_message=message,
         )
 
-    except Exception as exc:
-        print(f"[PIPELINE] Storage failed for '{file_name}': {exc}")
-        mark_document_error(doc_id, stage="storage", message=str(exc))
-        return "error"
+    # ── Stage 3: Storage ──────────────────────────────────────────────────
+    update_document_status(doc_id, "storing")
+    early = None
+    vector_ids = []
+
+    with run.stage("storing"):
+        try:
+            run.log("INFO", "Storing embeddings in Qdrant")
+            vector_ids = store_embeddings(
+                chunks,
+                uid=uid,
+                file_name=file_name,
+                doc_id=doc_id,
+            )
+
+        except Exception as exc:
+            run.log("ERROR", f"Storage failed for '{file_name}': {exc}")
+            mark_document_error(doc_id, stage="storage", message=str(exc))
+            early = ("error", "storage", str(exc))
+
+    if early:
+        outcome, error_stage, error_message = early
+        return run.finish(
+            outcome,
+            chunk_count=len(chunks),
+            error_stage=error_stage,
+            error_message=error_message,
+        )
 
     # Done
     mark_document_ready(doc_id, vector_ids)
-    print(f"[PIPELINE] Done — '{file_name}': {len(vector_ids)} vectors stored.")
+    run.log("INFO", f"Done — '{file_name}': {len(vector_ids)} vectors stored")
 
     # Best-effort — a classification failure must not undo a ready doc.
     try:
@@ -240,9 +305,9 @@ def process_document(
         topic = classify_document_topic(doc_id)
         store_document_topic(doc_id, topic)
     except Exception as exc:
-        print(f"[PIPELINE] Warning: topic classification failed for '{file_name}': {exc}")
+        run.log("WARNING", f"Topic classification failed for '{file_name}': {exc}")
 
-    return "ready"
+    return run.finish("ready", chunk_count=len(chunks), vector_count=len(vector_ids))
 
 
 def process_confirmed_ocr_text(
@@ -250,6 +315,8 @@ def process_confirmed_ocr_text(
     uid: str,
     file_name: str,
     doc_id: str,
+    trigger: str = "ocr_confirm",
+    attempt: int = 0,
 ) -> str:
     """
     Entry point for the embedding pipeline after a user confirms their OCR text.
@@ -263,55 +330,94 @@ def process_confirmed_ocr_text(
         uid:       Firebase UID of the document owner.
         file_name: Original image filename.
         doc_id:    Firestore document ID to update throughout.
+        trigger:   Lineage trigger — an ALLOWED_TRIGGERS value.
+        attempt:   PRIOR delivery attempts; 0 on first delivery.
 
     Returns:
         "ready" | "error" — see process_document's docstring; the same
         never-raises contract applies here.
+
+    This entry point has NO extracting stage — the text is already
+    confirmed, so its stages map legitimately differs in shape from
+    process_document's.
     """
+    run = PipelineRun(doc_id, file_name, trigger, attempt)
+
     # ── Stage 2: Embedding ────────────────────────────────────────────────
     update_document_status(doc_id, "embedding")
-    try:
-        chunks = chunk_text(text)
-        if not chunks:
-            mark_document_error(
-                doc_id,
-                stage="embedding",
-                message="No text to embed. The confirmed text may be empty.",
-            )
-            return "error"
+    chunks = None
+    early = None
 
-        print(f"[PIPELINE] Embedding {len(chunks)} confirmed OCR chunks for '{file_name}' …")
-        chunks = embed_chunks(chunks)
+    with run.stage("embedding"):
+        try:
+            chunks = chunk_text(text)
+            if not chunks:
+                message = "No text to embed. The confirmed text may be empty."
+                mark_document_error(doc_id, stage="embedding", message=message)
+                early = ("error", "embedding", message)
+            else:
+                run.log("INFO", f"Embedding {len(chunks)} confirmed OCR chunks for '{file_name}'")
+                chunks = embed_chunks(chunks)
 
-    except Exception as exc:
-        print(f"[PIPELINE] Embedding failed for '{file_name}': {exc}")
-        mark_document_error(doc_id, stage="embedding", message=str(exc))
-        return "error"
+        except Exception as exc:
+            run.log("ERROR", f"Embedding failed for '{file_name}': {exc}")
+            mark_document_error(doc_id, stage="embedding", message=str(exc))
+            early = ("error", "embedding", str(exc))
+
+    if early:
+        outcome, error_stage, error_message = early
+        return run.finish(outcome, error_stage=error_stage, error_message=error_message)
+
+    # ── Quality gate (D7): nothing reaches Qdrant unvalidated ─────────────
+    violations = validate_chunks(chunks)
+    if violations:
+        message = _quality_message(violations)
+        run.log("ERROR", f"Quality gate failed for '{file_name}'", violations=len(violations))
+        mark_document_error(doc_id, stage="quality", message=message)
+        return run.finish(
+            "error",
+            chunk_count=len(chunks),
+            error_stage="quality",
+            error_message=message,
+        )
 
     # ── Stage 3: Qdrant Storage ───────────────────────────────────────────
     update_document_status(doc_id, "storing")
-    try:
-        print(f"[PIPELINE] Storing confirmed OCR embeddings for '{file_name}' …")
-        vector_ids = store_embeddings(
-            chunks,
-            uid=uid,
-            file_name=file_name,
-            doc_id=doc_id,
+    early = None
+    vector_ids = []
+
+    with run.stage("storing"):
+        try:
+            run.log("INFO", f"Storing confirmed OCR embeddings for '{file_name}'")
+            vector_ids = store_embeddings(
+                chunks,
+                uid=uid,
+                file_name=file_name,
+                doc_id=doc_id,
+            )
+
+        except Exception as exc:
+            run.log("ERROR", f"Storage failed for '{file_name}': {exc}")
+            mark_document_error(doc_id, stage="storage", message=str(exc))
+            early = ("error", "storage", str(exc))
+
+    if early:
+        outcome, error_stage, error_message = early
+        return run.finish(
+            outcome,
+            chunk_count=len(chunks),
+            error_stage=error_stage,
+            error_message=error_message,
         )
 
-    except Exception as exc:
-        print(f"[PIPELINE] Storage failed for '{file_name}': {exc}")
-        mark_document_error(doc_id, stage="storage", message=str(exc))
-        return "error"
-
     mark_document_ready(doc_id, vector_ids)
-    print(f"[PIPELINE] Done — '{file_name}': {len(vector_ids)} confirmed OCR vectors stored.")
+    run.log("INFO", f"Done — '{file_name}': {len(vector_ids)} confirmed OCR vectors stored")
 
     try:
         from features.quizgen.topic_classifier import classify_document_topic
         topic = classify_document_topic(doc_id)
         store_document_topic(doc_id, topic)
     except Exception as exc:
-        print(f"[PIPELINE] Warning: topic classification failed for '{file_name}': {exc}")
+        run.log("WARNING", f"Topic classification failed for '{file_name}': {exc}")
 
-    return "ready"
+    return run.finish("ready", chunk_count=len(chunks), vector_count=len(vector_ids))
