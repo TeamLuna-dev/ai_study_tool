@@ -6,11 +6,30 @@ Does not validate files, generate embeddings, or handle HTTP concerns.
 
 Imports firebase_admin_config lazily (inside functions, not at module level)
 so this file can be imported in tests without needing real Firebase credentials.
+
+Every status write stamps statusUpdatedAt, which is what makes both the
+ingestion SLO and the stuck-doc reconciler measurable. mark_document_error
+is the single chokepoint that emits document_processing_failed — it already
+sees every document failure (pipeline stages, queue/infra, the quality gate
+and the reconciler), so one emitter covers all four populations.
 """
 
 import os
 import uuid
+from datetime import datetime, timedelta, timezone
+
 from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+
+from observability.logging_config import get_logger
+
+log = get_logger(__name__)
+
+# Statuses the pipeline passes through but never rests in. Declared HERE,
+# not in tasks.py: tasks.py already imports downward from this module, so
+# the reverse import would close a cycle and break app boot.
+# pending_review is deliberately absent — it waits on a human, which makes
+# it terminal for SLO purposes even though processing later resumes.
+NON_TERMINAL_STATUSES = ("processing", "extracting", "embedding", "storing")
 
 
 class FirebaseStorageError(Exception):
@@ -29,7 +48,8 @@ def _get_firebase():
         (db, bucket) tuple from firebase_admin_config.
     """
     import sys
-    # Add backend/ to path so firebase_admin_config can be found
+    # Resolves to backend/features, not backend/ — the import below works
+    # because backend/ is already on sys.path. Left as-is deliberately.
     backend_dir = os.path.join(os.path.dirname(__file__), "..")
     if os.path.abspath(backend_dir) not in sys.path:
         sys.path.insert(0, os.path.abspath(backend_dir))
@@ -99,7 +119,11 @@ def upload_file_to_storage(
             f"Failed to create Firestore document: {exc}"
         ) from exc
 
-    print(f"[FIREBASE] Uploaded {original_filename} for UID {uid} → {storage_path}")
+    log.info("File uploaded", extra={"event": {
+        "doc_id": doc_ref.id,
+        "file_name": original_filename,
+        "storage_path": storage_path,
+    }})
 
     return {
         "doc_id":       doc_ref.id,
@@ -115,18 +139,24 @@ def update_document_status(doc_id: str, status: str, extra: dict = None) -> None
 
     Arguments:
         doc_id:  Firestore document ID.
-        status:  One of "extracting", "embedding", "storing", "ready", "error".
+        status:  One of "processing", "extracting", "embedding",
+                 "pending_review", "storing", "ready", "error".
         extra:   Optional extra fields to merge into the update (e.g. vectorIds).
     """
     db, _ = _get_firebase()
     update = {"status": status}
     if extra:
         update.update(extra)
+    # After the merge, so a caller's extra can never clobber the stamp
+    # the SLO and the reconciler both read.
+    update["statusUpdatedAt"] = SERVER_TIMESTAMP
     try:
         db.collection("documents").document(doc_id).update(update)
     except Exception as exc:
         # Non-fatal — log but don't crash the pipeline
-        print(f"[FIREBASE] Warning: could not update status to '{status}': {exc}")
+        log.warning("Could not update document status", extra={"event": {
+            "doc_id": doc_id, "status": status, "error": str(exc),
+        }})
 
 
 
@@ -135,8 +165,10 @@ def mark_document_ready(doc_id: str, vector_ids: list) -> None:
     Updates a Firestore document status to "ready" after embeddings stored.
     """
     update_document_status(doc_id, "ready", {"vectorIds": vector_ids})
-    print(f"[FIREBASE] Document {doc_id} marked ready with {len(vector_ids)} vectors.")
-    
+    log.info("Document marked ready", extra={"event": {
+        "doc_id": doc_id, "vector_count": len(vector_ids),
+    }})
+
 
 def get_document_for_processing(doc_id: str) -> dict | None:
     """
@@ -194,7 +226,9 @@ def store_ocr_text(doc_id: str, text: str) -> None:
         db, _ = _get_firebase()
         db.collection("documents").document(doc_id).update({"ocr_text": text})
     except Exception as exc:
-        print(f"[FIREBASE] Warning: could not store OCR text for {doc_id}: {exc}")
+        log.warning("Could not store OCR text", extra={"event": {
+            "doc_id": doc_id, "error": str(exc),
+        }})
 
 
 
@@ -206,9 +240,13 @@ def store_document_topic(doc_id: str, topic: str) -> None:
     try:
         db, _ = _get_firebase()
         db.collection("documents").document(doc_id).update({"topic": topic})
-        print(f"[FIREBASE] Document {doc_id} classified as '{topic}'.")
+        log.info("Document topic classified", extra={"event": {
+            "doc_id": doc_id, "topic": topic,
+        }})
     except Exception as exc:
-        print(f"[FIREBASE] Warning: could not store topic for {doc_id}: {exc}")
+        log.warning("Could not store document topic", extra={"event": {
+            "doc_id": doc_id, "error": str(exc),
+        }})
 
 
 def mark_document_error(doc_id: str, stage: str, message: str) -> None:
@@ -216,23 +254,91 @@ def mark_document_error(doc_id: str, stage: str, message: str) -> None:
     Updates a Firestore document status to "error" with structured context.
     Best-effort — logs but does not raise if the update itself fails.
 
+    This is the single emitter of document_processing_failed — it sees
+    every document failure, and jsonPayload.stage discriminates the four
+    populations (pipeline stage, quality gate, task/infra, reconciler).
+
     Arguments:
         doc_id:  Firestore document ID.
         stage:   Which pipeline stage failed: "extraction", "embedding",
-                 "storage", or "task" (queue/infra failure outside the
+                 "storage", "quality" (the DQ gate), "stalled" (the
+                 reconciler), or "task" (queue/infra failure outside the
                  pipeline itself, e.g. a Storage download or enqueue error).
         message: Human-readable description of what went wrong.
     """
+    # BEFORE the write, so the metric counts the failure even when
+    # Firestore itself is what is failing.
+    log.error("Document processing failed", extra={"event": {
+        "event_type": "document_processing_failed",
+        "doc_id": doc_id,
+        "stage": stage,
+        "error": message,
+    }})
+
     try:
         db, _ = _get_firebase()
         db.collection("documents").document(doc_id).update({
             "status": "error",
+            "statusUpdatedAt": SERVER_TIMESTAMP,
             "error": {
                 "stage":   stage,
                 "message": message,
             },
         })
-        print(f"[FIREBASE] Document {doc_id} error at '{stage}': {message}")
 
     except Exception as exc:
-        print(f"[FIREBASE] Warning: could not mark document as error: {exc}")
+        log.warning("Could not mark document as error", extra={"event": {
+            "doc_id": doc_id, "stage": stage, "error": str(exc),
+        }})
+
+
+def find_stalled_documents(threshold_minutes: int) -> list:
+    """
+    Returns documents stuck in a non-terminal status past the threshold.
+
+    All Firestore access stays in this module (its single responsibility);
+    features/upload/tasks.py owns only the route and the schedule.
+
+    Exceptions propagate. The rationale is NOT that Cloud Scheduler retries
+    a 500 — this repo's Scheduler jobs ship with no retry config — but that
+    the next */15 tick IS the retry, at a cost of <=15 min of latency.
+
+    Returns:
+        [{"doc_id", "file_name", "status", "stamped_at", "owner_id"}]
+    """
+    db, _ = _get_firebase()
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=threshold_minutes)
+
+    # Positional where() matches every other query in this repo; the
+    # 2.26.0 deprecation warning is a repo-wide follow-up, not a
+    # one-call-site migration. Firestore `in` caps at 10; 4 is fine.
+    query = (
+        db.collection("documents")
+        .where("status", "in", list(NON_TERMINAL_STATUSES))
+        # Bounded sweep — the next tick picks up any remainder.
+        .limit(200)
+    )
+
+    stalled = []
+    for snapshot in query.stream():
+        record = snapshot.to_dict() or {}
+
+        # statusUpdatedAt is DE-4's stamp; pre-DE-4 docs only have uploadedAt.
+        stamped_at = record.get("statusUpdatedAt") or record.get("uploadedAt")
+
+        # Age is filtered in Python — a range filter on a second field
+        # would need a composite index. A doc with NEITHER stamp is
+        # stalled by definition.
+        if stamped_at is not None and stamped_at > cutoff:
+            continue
+
+        stalled.append({
+            "doc_id":    snapshot.id,
+            "file_name": record.get("fileName", "<unknown>"),
+            "status":    record.get("status", "<none>"),
+            "stamped_at": stamped_at,
+            "owner_id":  record.get("ownerId"),
+        })
+
+    return stalled
