@@ -324,6 +324,7 @@ Set via `--set-env-vars` on deploy, or `gcloud run services update ... --update-
 | `QDRANT_URL` | `https://92db3cd0-0a97-4304-8b44-e614f5e13fcc.us-east4-0.gcp.cloud.qdrant.io` |
 | `FRONTEND_URL` | `https://docent.study` |
 | `TASKS_QUEUE` | `process-document` — unset falls back to an in-process thread |
+| `STALLED_AFTER_MINUTES` | unset — code defaults to `30` (reconciler stall threshold) |
 
 <!-- Pre-domain value. Was the only prod CORS origin before
      the same-origin rewrite made the allowlist moot.
@@ -386,6 +387,47 @@ Firebase Hosting doesn't have server logs — it's a CDN. Frontend issues show u
 - **Browser DevTools Console** — JS errors
 - **Browser DevTools Network tab** — failed API calls, CORS errors, 4xx/5xx responses
 - **Firebase Console → Hosting** — deploy history, rollback, version compare
+
+---
+
+## Monitoring & alerts
+
+DE-4 (`docs/de.phase2.md` D8 and `backend/observability/README.md`). Every
+converted log line is one JSON object on stdout, which Cloud Run parses into
+`jsonPayload` — `severity` is honored, and `event_type` and `logger` are
+filterable.
+
+Run once (idempotent — safe to re-run), **before** the backend deploy, because
+log-based metrics only count entries written after the metric exists:
+
+```bash
+bash infra/setup_monitoring.sh
+```
+
+It creates four log-based metrics with `> 0 over 5 min` email alert policies:
+`quiz_attempt_persist_failed`, `user_stats_refresh_failed`,
+`document_processing_failed` and `stalled_documents_found`; plus the `*/15`
+stuck-document reconciler job.
+
+Manual trigger (does not wait for the next 15-minute tick):
+
+```bash
+gcloud scheduler jobs run reconcile-stalled-documents --location=us-central1
+```
+
+Logs Explorer example:
+
+```
+jsonPayload.event_type="document_processing_failed"
+```
+
+`jsonPayload.stage` discriminates that event's four populations (pipeline
+stage, quality gate, task/infra, reconciler).
+
+Note `/internal/**` is **not** proxied by `docent.study` — `firebase.json`
+rewrites only `/api/**`. A reconciler curl against the public domain returns the
+SPA's `index.html` with HTTP 200, which looks like success and is not. Verify
+against the `run.app` URL.
 
 ---
 
@@ -690,3 +732,4 @@ If the project somehow disappears and you need to recreate everything:
 | 2026-08-13 | DE-5: quiz_attempts CDC → BigQuery via extension (`firebase.json` extensions block, `backend/warehouse/`) | Christian |
 | 2026-08-19 | DE-6: quality-gated topic mart + nightly reverse-ETL to user_stats (`infra/setup_scheduler.sh`, `/internal/jobs`) | Christian |
 | 2026-09-15 | DE-3 cutover gap found and closed: `infra/enable_queue.sh` (scripts the skipped manual step), `infra/verify_ingestion_wiring.sh` (wiring assertions, CI-able), `backend/tools/redrive_stranded.py` (drains docs stranded by the fallback) | Christian |
+| 2026-09-15 | DE-4: structured JSON logs, pipeline_runs lineage, stalled-doc reconciler + log-based alerts (`infra/setup_monitoring.sh`) | Christian |
