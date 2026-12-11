@@ -17,13 +17,15 @@ it (features/progress/services.py get_user_stats), falling back to the
 live collection scan when the doc is absent.
 """
 
-import json
 import os
 
 from flask import Blueprint, jsonify, request
 from firebase_admin import firestore
 
 from security.firebase_admin_config import db
+from observability.logging_config import get_logger
+
+log = get_logger(__name__)
 
 # Aliased so flask's `request` above is never shadowed — same pattern
 # as features/upload/tasks.py.
@@ -117,13 +119,13 @@ def refresh_user_stats():
             failures["row_parity"] = firestore_count - staging_count
 
     if failures:
-        # Load-bearing string — DE-4 builds a log-based alert on this
-        # verbatim. Do not reword it.
-        print(json.dumps({
-            "severity": "ERROR",
+        # Load-bearing string — DE-4's log-based alert filters on this
+        # verbatim. Do not reword it. "severity" comes from the level;
+        # repeating it in the event dict would override the level.
+        log.error("User stats refresh failed", extra={"event": {
             "event_type": "user_stats_refresh_failed",
             "failed_assertions": failures,
-        }))
+        }})
         # Nothing below has run yet — the last good mart and user_stats
         # docs survive because these writes simply never happen.
         return jsonify({
@@ -183,8 +185,11 @@ def refresh_user_stats():
     if ops > 0:
         batch.commit()
 
-    print(f"[JOBS] refresh-user-stats: {len(users)} users, "
-          f"{stale_deleted} stale docs deleted, {len(mart_rows)} mart rows")
+    log.info("refresh-user-stats complete", extra={"event": {
+        "users_updated": len(users),
+        "stale_stats_deleted": stale_deleted,
+        "mart_rows": len(mart_rows),
+    }})
     return jsonify({
         "users_updated": len(users),
         "stale_stats_deleted": stale_deleted,
