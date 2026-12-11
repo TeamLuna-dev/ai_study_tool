@@ -1,0 +1,30 @@
+{
+  "displayName": "document_processing_failed > 0",
+  "documentation": {
+    "content": "A document failed processing. jsonPayload.stage discriminates: pipeline stage (extraction/embedding/storage), quality gate, task/infra, or the stalled reconciler.",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "document_processing_failed over 5 minutes",
+      "conditionThreshold": {
+        "filter": "metric.type=\"logging.googleapis.com/user/document_processing_failed\"",
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_SUM",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ]
+      }
+    }
+  ],
+  "notificationChannels": [
+    "@CHANNEL_ID@"
+  ],
+  "enabled": true
+}
