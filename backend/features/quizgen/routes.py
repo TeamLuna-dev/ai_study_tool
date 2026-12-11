@@ -1,5 +1,4 @@
 # Defines the routes for the quiz-gen service.
-import json
 import os
 import sys
 
@@ -16,9 +15,12 @@ from .service import generate_adaptive_quiz
 from features.upload.auth import verify_firebase_token
 from features.progress.services import save_quiz_attempt
 from models.events import QuizAttemptEvent
+from observability.logging_config import get_logger
 
 # Allow import from sibling embeddings folder
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "embeddings")))
+
+log = get_logger(__name__)
 
 quiz_bp = Blueprint("quiz_bp", __name__)
 
@@ -88,16 +90,22 @@ async def generate_quiz():
         rule_fail_count = len(rule_result["failed"])
         rule_pct = round((rule_pass_count / total_questions) * 100, 1) if total_questions else 0
 
-        print(f"[INTEGRITY] Rule checks: {rule_pass_count}/{total_questions} passed ({rule_pct}%)")
+        log.info("Integrity rule checks complete", extra={"event": {
+            "doc_id": doc_id, "passed": rule_pass_count,
+            "total": total_questions, "percent": rule_pct,
+        }})
 
         if rule_result["blocked"]:
-            print(f"[INTEGRITY] Quiz blocked by rule checks — {rule_fail_count} question(s) failed.")
+            log.warning("Quiz blocked by rule checks", extra={"event": {
+                "doc_id": doc_id, "failed": rule_fail_count,
+            }})
             return jsonify({
                 "error": "Generated quiz failed integrity checks.",
                 "failed": rule_result["failed"],
             }), 422
 
-        print(f"[INTEGRITY] Rule checks passed — proceeding to LLM verification.")
+        log.info("Rule checks passed — proceeding to LLM verification",
+                 extra={"event": {"doc_id": doc_id}})
 
         load_dotenv()
         anthropic_client = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_LUNA_KEY"))
@@ -106,7 +114,10 @@ async def generate_quiz():
         llm_fail_count = len(llm_result["failed"])
         llm_pct = round((llm_pass_count / total_questions) * 100, 1) if total_questions else 0
 
-        print(f"[INTEGRITY] LLM verification: {llm_pass_count}/{total_questions} passed ({llm_pct}%)")
+        log.info("LLM verification complete", extra={"event": {
+            "doc_id": doc_id, "passed": llm_pass_count,
+            "total": total_questions, "percent": llm_pct,
+        }})
 
         # For demo day, LLM verification is NON-BLOCKING this is not supposed to be merged to main
         # if llm_result["blocked"]:
@@ -116,7 +127,9 @@ async def generate_quiz():
         #         "failed": llm_result["failed"],
         #     }), 422
 
-        print(f"[INTEGRITY] All checks passed — quiz approved ({llm_pct}% integrity score).")
+        log.info("Quiz approved", extra={"event": {
+            "doc_id": doc_id, "integrity_percent": llm_pct,
+        }})
 
         log_integrity_result(
             notes=notes,
@@ -131,7 +144,7 @@ async def generate_quiz():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
-        print(f"[QUIZ-GEN] Error: {e}")
+        log.error("Quiz route failed", extra={"event": {"error": str(e)}})
         return jsonify({"error": "Internal server error"}), 500
 
 
@@ -199,14 +212,16 @@ def score_quiz():
             )
             analytics_saved = True
         except Exception as exc:
-            # Loud, structured failure — Cloud Logging parses this as ERROR
-            print(json.dumps({
-                "severity": "ERROR",
+            # Load-bearing string — a log-based alert filters on it
+            # verbatim. Do not reword it. "severity" is supplied by the
+            # formatter from the level; repeating it here would merge
+            # last and silently override the level.
+            log.error("Quiz attempt persist failed", extra={"event": {
                 "event_type": "quiz_attempt_persist_failed",
                 "user_id": uid,
                 "topic": topic,
                 "error": str(exc),
-            }))
+            }})
             analytics_saved = False
 
         return jsonify({
@@ -223,5 +238,5 @@ def score_quiz():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
-        print(f"[QUIZ-GEN] Error: {e}")
+        log.error("Quiz route failed", extra={"event": {"error": str(e)}})
         return jsonify({"error": "Internal server error"}), 500
