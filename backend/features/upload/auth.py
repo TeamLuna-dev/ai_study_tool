@@ -13,6 +13,10 @@ import os
 import firebase_admin
 from firebase_admin import auth
 
+from observability.logging_config import get_logger
+
+log = get_logger(__name__)
+
 # ---------------------------------------------------------------------------
 # Dev mode — reads from .env via python-dotenv (loaded in main.py)
 # DEV_MODE=true  → skips Firebase, returns a hardcoded test UID
@@ -50,7 +54,10 @@ def verify_firebase_token(request):
     """
     # ── Dev mode bypass ───────────────────────────────────────────────────
     if DEV_MODE:
-        print(f"[DEV_MODE] Skipping Firebase auth — using UID: {DEV_UID}")
+        # WARNING, not INFO: this line firing in prod is an auth bypass.
+        log.warning("DEV_MODE — skipping Firebase auth", extra={"event": {
+            "user_id": DEV_UID,
+        }})
         return DEV_UID, None
 
     # ── Production: verify real token ────────────────────────────────────
