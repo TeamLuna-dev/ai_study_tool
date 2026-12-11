@@ -1,0 +1,30 @@
+{
+  "displayName": "stalled_documents_found > 0",
+  "documentation": {
+    "content": "The */15 reconciler found documents left non-terminal past STALLED_AFTER_MINUTES. Expect a matching burst of document_processing_failed \u2014 that fan-out is deliberate.",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "stalled_documents_found over 5 minutes",
+      "conditionThreshold": {
+        "filter": "metric.type=\"logging.googleapis.com/user/stalled_documents_found\"",
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_SUM",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ]
+      }
+    }
+  ],
+  "notificationChannels": [
+    "@CHANNEL_ID@"
+  ],
+  "enabled": true
+}
