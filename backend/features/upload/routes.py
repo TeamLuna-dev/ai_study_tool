@@ -13,7 +13,10 @@ import os
 import sys
 import uuid
 from flask import Blueprint, jsonify, request
+from observability.logging_config import get_logger
 from .auth import verify_firebase_token
+
+log = get_logger(__name__)
 
 # Add backend/embeddings to path so pipeline can be imported
 """_embeddings_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "embeddings"))
@@ -103,7 +106,9 @@ def upload_file():
         with open(temp_path, "wb") as f:
             f.write(file_bytes)
 
-        print(f"[UPLOAD] Stored temp file for UID {uid}: {safe_filename}")
+        log.info("Stored temp file (DEV_MODE)", extra={"event": {
+            "user_id": uid, "file_name": safe_filename,
+        }})
 
         return jsonify({
             "message": "File received and stored for processing.",
@@ -146,7 +151,9 @@ def upload_file():
                 result["doc_id"], "task",
                 f"Enqueue failed: {exc}",
             )
-            print(f"[UPLOAD] Enqueue failed: {exc}")
+            log.warning("Enqueue failed", extra={"event": {
+                "doc_id": result["doc_id"], "error": str(exc),
+            }})
 
         return jsonify({
             "message": (
