@@ -11,9 +11,10 @@ Two fixtures are used:
 """
 
 import io
+import json
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
@@ -190,8 +191,10 @@ def test_ocr_confirm_reads_stored_text_not_storage(mock_get_doc, mock_download):
         outcome = tasks_mod.run_document_processing("d1", "ocr_confirm")
 
     assert outcome == "ready"
+    # trigger/attempt are DE-4's lineage passthrough; still exact-match.
     mock_proc.assert_called_once_with(
-        text="confirmed text", uid="u1", file_name="f.png", doc_id="d1"
+        text="confirmed text", uid="u1", file_name="f.png", doc_id="d1",
+        trigger="ocr_confirm", attempt=0,
     )
     mock_download.assert_not_called()
 
@@ -327,3 +330,125 @@ def test_no_thread_pool_executor_left_in_source():
     source = inspect.getsource(routes)
     assert "ThreadPoolExecutor" not in source
     assert "_executor" not in source
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# (k) DE-4 reconciler — the stuck-doc sweep behind the same OIDC gate
+#
+# capsys works here only because get_logger() self-configures: this
+# fixture builds a bare Flask app and never calls create_app() (TRAP B).
+# ═══════════════════════════════════════════════════════════════════════════
+
+def test_reconcile_requires_oidc(client, monkeypatch):
+    monkeypatch.setattr(tasks_mod, "DEV_MODE", False)
+    res = client.post("/internal/tasks/reconcile-stalled")
+    assert res.status_code == 403
+
+
+@patch("features.upload.firebase_storage._get_firebase")
+@patch("features.upload.tasks.find_stalled_documents")
+def test_reconcile_marks_stalled_docs(mock_find, mock_get_firebase, client, capsys):
+    mock_find.return_value = [
+        {"doc_id": "d1", "file_name": "a.pdf", "status": "extracting",
+         "stamped_at": None, "owner_id": "u1"},
+        {"doc_id": "d2", "file_name": "b.pdf", "status": "embedding",
+         "stamped_at": None, "owner_id": "u2"},
+    ]
+    mock_get_firebase.return_value = (MagicMock(), MagicMock())
+
+    with patch("observability.lineage._get_firebase",
+               return_value=(MagicMock(), MagicMock())):
+        res = client.post("/internal/tasks/reconcile-stalled")
+
+    assert res.status_code == 200
+    assert res.json["stalled"] == 2
+
+    lines = [json.loads(l) for l in capsys.readouterr().out.splitlines() if l.strip()]
+
+    # Deliberate fan-out: one per-doc failure event AND one summary.
+    failures = [l for l in lines if l.get("event_type") == "document_processing_failed"]
+    assert len(failures) == 2
+    assert {f["doc_id"] for f in failures} == {"d1", "d2"}
+    assert all(f["stage"] == "stalled" for f in failures)
+
+    summary = [l for l in lines if l.get("event_type") == "stalled_documents_found"]
+    assert len(summary) == 1
+    assert summary[0]["severity"] == "ERROR"
+    assert summary[0]["count"] == 2
+    assert sorted(summary[0]["doc_ids"]) == ["d1", "d2"]
+
+
+@patch("features.upload.tasks.find_stalled_documents")
+def test_reconcile_with_no_stalled_docs_emits_no_error(mock_find, client, capsys):
+    mock_find.return_value = []
+
+    res = client.post("/internal/tasks/reconcile-stalled")
+
+    assert res.status_code == 200
+    assert res.json["stalled"] == 0
+
+    lines = [json.loads(l) for l in capsys.readouterr().out.splitlines() if l.strip()]
+    assert not [l for l in lines if l["severity"] == "ERROR"]
+    assert not [l for l in lines if l.get("event_type") == "stalled_documents_found"]
+
+
+def test_reconcile_uses_the_configured_threshold(client):
+    """The route must read the module global, not a hardcoded 30."""
+    with patch("features.upload.tasks.find_stalled_documents",
+               return_value=[]) as mock_find:
+        client.post("/internal/tasks/reconcile-stalled")
+
+    mock_find.assert_called_once_with(tasks_mod.STALLED_AFTER_MINUTES)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# (l) DE-4 source pin — the converted files must not regain print()
+# ═══════════════════════════════════════════════════════════════════════════
+
+CONVERTED_MODULES = [
+    "embeddings.pipeline",
+    "embeddings.qdrant_store",
+    "features.upload.routes",
+    "features.upload.tasks",
+    "features.upload.auth",
+    "features.upload.firebase_storage",
+    "features.quizgen.routes",
+    "features.progress.jobs",
+    "app",
+]
+
+
+def _live_lines(source: str) -> list:
+    """Source lines with comments and docstring bodies stripped out."""
+    live = []
+    in_docstring = False
+    for raw in source.splitlines():
+        line = raw.strip()
+        # Crude but sufficient: these files have no inline triple quotes.
+        if line.startswith('"""') or line.startswith("'''"):
+            # A one-line docstring opens and closes on the same line.
+            if not (len(line) > 3 and line.endswith(line[:3])):
+                in_docstring = not in_docstring
+            continue
+        if in_docstring or line.startswith("#"):
+            continue
+        live.append(line)
+    return live
+
+
+def test_converted_files_have_no_live_print_calls():
+    import importlib
+    import inspect
+    import re
+
+    # \b keeps "Blueprint(" out — its 'p' has no preceding word boundary.
+    print_call = re.compile(r"\bprint\s*\(")
+
+    offenders = []
+    for module_name in CONVERTED_MODULES:
+        module = importlib.import_module(module_name)
+        for line in _live_lines(inspect.getsource(module)):
+            if print_call.search(line):
+                offenders.append(f"{module_name}: {line}")
+
+    assert not offenders, "print() left in a converted file: " + "; ".join(offenders)
