@@ -1,0 +1,30 @@
+{
+  "displayName": "user_stats_refresh_failed > 0",
+  "documentation": {
+    "content": "The nightly DQ / Firestore-vs-staging parity gate failed and the mart publish was aborted (DE-6). This IS D8's daily reconciliation alert.",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "user_stats_refresh_failed over 5 minutes",
+      "conditionThreshold": {
+        "filter": "metric.type=\"logging.googleapis.com/user/user_stats_refresh_failed\"",
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_SUM",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ]
+      }
+    }
+  ],
+  "notificationChannels": [
+    "@CHANNEL_ID@"
+  ],
+  "enabled": true
+}
