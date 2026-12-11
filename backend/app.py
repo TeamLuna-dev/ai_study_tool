@@ -3,9 +3,17 @@ from flask_cors import CORS
 import os
 from dotenv import load_dotenv
 
+from observability.logging_config import configure_logging, get_logger
+
+log = get_logger(__name__)
+
+
 def create_app():
     # Load .env from project root
     load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+
+    # Belt-and-braces: get_logger() already self-configures on import.
+    configure_logging()
 
     app = Flask(__name__)
 
@@ -48,45 +56,57 @@ def create_app():
     try:
         from features.quizgen.routes import quiz_bp
         app.register_blueprint(quiz_bp, url_prefix="/api/quiz")
-        print("Quiz feature loaded")
+        log.info("Quiz feature loaded")
     except Exception as e:
-        print("Quiz feature failed to load:", e)
+        log.error("Quiz feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "quiz", "error": str(e),
+        }})
 
     try:
         from features.summarizer.routes import summarizer_bp
         app.register_blueprint(summarizer_bp, url_prefix="/api/summarizer")
-        print("Summarizer feature loaded")
+        log.info("Summarizer feature loaded")
     except Exception as e:
-        print("Summarizer feature failed to load:", e)
+        log.error("Summarizer feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "summarizer", "error": str(e),
+        }})
 
     try:
         from features.upload.routes import upload_bp, ocr_bp
         app.register_blueprint(upload_bp, url_prefix="/api/upload")
         app.register_blueprint(ocr_bp, url_prefix="/api/ocr")
-        print("Upload feature loaded")
+        log.info("Upload feature loaded")
     except Exception as e:
-        print("Upload feature failed to load:", e)
+        log.error("Upload feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "upload", "error": str(e),
+        }})
 
     try:
         from features.progress.routes import progress_bp
         app.register_blueprint(progress_bp, url_prefix="/api/progress")
-        print("Progress feature loaded")
+        log.info("Progress feature loaded")
     except Exception as e:
-        print("Progress feature failed to load:", e)
+        log.error("Progress feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "progress", "error": str(e),
+        }})
 
     try:
         from features.rooms.routes import rooms_bp
         app.register_blueprint(rooms_bp, url_prefix="/api/rooms")
-        print("Rooms feature loaded")
+        log.info("Rooms feature loaded")
     except Exception as e:
-        print("Rooms feature failed to load:", e)
+        log.error("Rooms feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "rooms", "error": str(e),
+        }})
 
     try:
         from features.study_brief.routes import study_brief_bp
         app.register_blueprint(study_brief_bp, url_prefix="/api/study-brief")
-        print("Study Brief feature loaded")
+        log.info("Study Brief feature loaded")
     except Exception as e:
-        print("Study Brief feature failed to load:", e)
+        log.error("Study Brief feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "study_brief", "error": str(e),
+        }})
 
     try:
         # /internal (not /api) — firebase.json rewrites only /api/**, so
@@ -94,18 +114,22 @@ def create_app():
         # handler is the gate on the public run.app URL.
         from features.upload.tasks import tasks_bp
         app.register_blueprint(tasks_bp, url_prefix="/internal/tasks")
-        print("Tasks feature loaded")
+        log.info("Tasks feature loaded")
     except Exception as e:
-        print("Tasks feature failed to load:", e)
+        log.error("Tasks feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "tasks", "error": str(e),
+        }})
 
     try:
         # Same /internal rationale as tasks_bp above — Cloud Scheduler's
         # OIDC token is the gate, not network placement.
         from features.progress.jobs import jobs_bp
         app.register_blueprint(jobs_bp, url_prefix="/internal/jobs")
-        print("Jobs feature loaded")
+        log.info("Jobs feature loaded")
     except Exception as e:
-        print("Jobs feature failed to load:", e)
+        log.error("Jobs feature failed to load", extra={"event": {
+            "event_type": "feature_load_failed", "feature": "jobs", "error": str(e),
+        }})
 
     return app
 
