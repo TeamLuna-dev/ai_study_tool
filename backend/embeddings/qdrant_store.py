@@ -36,6 +36,10 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from observability.logging_config import get_logger
+
+log = get_logger(__name__)
+
 QDRANT_URL       = os.getenv("QDRANT_URL", "http://localhost:6333")
 QDRANT_API_KEY   = os.getenv("QDRANT_API_KEY")
 COLLECTION_NAME  = os.getenv("QDRANT_COLLECTION", "study_documents")
@@ -59,7 +63,9 @@ def ensure_collection(client: QdrantClient) -> None:
             collection_name=COLLECTION_NAME,
             vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
         )
-        print(f"[QDRANT] Created collection '{COLLECTION_NAME}'.")
+        log.info("Created Qdrant collection", extra={"event": {
+            "collection": COLLECTION_NAME,
+        }})
 
 
 def store_embeddings(
@@ -129,6 +135,8 @@ def store_embeddings(
         )
 
     client.upsert(collection_name=COLLECTION_NAME, points=points)
-    print(f"[QDRANT] Stored {len(points)} vectors for doc '{doc_id}'.")
+    log.info("Stored vectors in Qdrant", extra={"event": {
+        "doc_id": doc_id, "vector_count": len(points),
+    }})
 
     return point_ids
