@@ -1,0 +1,30 @@
+{
+  "displayName": "quiz_attempt_persist_failed > 0",
+  "documentation": {
+    "content": "A scored quiz failed to persist a quiz_attempts document (DE-1). This is the metric that would have caught finding F1.",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "quiz_attempt_persist_failed over 5 minutes",
+      "conditionThreshold": {
+        "filter": "metric.type=\"logging.googleapis.com/user/quiz_attempt_persist_failed\"",
+        "comparison": "COMPARISON_GT",
+        "thresholdValue": 0,
+        "duration": "0s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "300s",
+            "perSeriesAligner": "ALIGN_SUM",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ]
+      }
+    }
+  ],
+  "notificationChannels": [
+    "@CHANNEL_ID@"
+  ],
+  "enabled": true
+}
