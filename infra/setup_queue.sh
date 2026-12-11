@@ -34,12 +34,16 @@ gcloud tasks queues update "$QUEUE" --location="$REGION" \
 # APIs (OpenAI, Unstructured) the pipeline calls per task.
 
 # Lets the backend's service account create tasks on this queue.
+# --condition=None: the policy holds conditional bindings, so gcloud
+# would otherwise stop and prompt, breaking unattended re-runs.
 gcloud projects add-iam-policy-binding "$PROJECT" \
-  --member="serviceAccount:$SA" --role="roles/cloudtasks.enqueuer"
+  --member="serviceAccount:$SA" --role="roles/cloudtasks.enqueuer" \
+  --condition=None
 
 # serviceAccountUser-on-itself is required for the SA to mint OIDC
 # tokens as itself when creating the task.
 gcloud iam service-accounts add-iam-policy-binding "$SA" --project="$PROJECT" \
-  --member="serviceAccount:$SA" --role="roles/iam.serviceAccountUser"
+  --member="serviceAccount:$SA" --role="roles/iam.serviceAccountUser" \
+  --condition=None
 
 echo "Done. Now set TASKS_QUEUE=process-document on the Cloud Run service."
