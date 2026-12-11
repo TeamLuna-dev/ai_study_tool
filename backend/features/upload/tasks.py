@@ -16,6 +16,13 @@ redrive path.
 
 TASKS_QUEUE unset (local dev) falls back to an in-process daemon thread
 so `docent.study` local flows keep working with zero new setup.
+
+This module also hosts the stuck-doc reconciler (DE-4 / D8): Cloud
+Scheduler POSTs /internal/tasks/reconcile-stalled every 15 minutes, and
+any document left non-terminal past STALLED_AFTER_MINUTES is marked
+error(stage="stalled"). That closes the one honest gap in the state
+machine — a container killed between retries otherwise strands a doc
+forever with nothing noticing.
 """
 
 import json
@@ -23,11 +30,17 @@ import os
 
 from flask import Blueprint, jsonify, request
 
+from observability.lineage import PipelineRun
+from observability.logging_config import get_logger
+
 from .firebase_storage import (
     mark_document_error,
     get_document_for_processing,
     download_document,
+    find_stalled_documents,
 )
+
+log = get_logger(__name__)
 
 # Aliased so flask's `request` above is never shadowed. google-auth is a
 # direct dependency already (requirements.txt) and safe at module level —
@@ -58,7 +71,49 @@ DEV_MODE = os.getenv("DEV_MODE", "false").lower() == "true"
 
 ALLOWED_TRIGGERS = {"upload", "ocr_confirm", "backfill"}
 
+# Must exceed a SINGLE attempt's Cloud Run timeout (300s), not the whole
+# retry window: each retry re-enters the pipeline and restamps
+# statusUpdatedAt, so the age clock resets per attempt. Tuning this below
+# ~10 minutes starts erroring healthy in-flight retries.
+STALLED_AFTER_MINUTES = int(os.getenv("STALLED_AFTER_MINUTES", "30"))
+
 tasks_bp = Blueprint("tasks", __name__)
+
+
+def _verify_oidc(request):
+    """
+    Verifies the caller is the queue's / scheduler's service account.
+
+    Returns None when the request is allowed, or a (response, 403) pair
+    the caller must return unchanged.
+
+    DEV_MODE, TASK_HANDLER_BASE_URL and TASKS_SERVICE_ACCOUNT are read as
+    module globals at CALL time, never captured as parameters or defaults
+    — tests monkeypatch them on this module, and a captured value would
+    make the OIDC tests pass against a disabled auth gate.
+    """
+    if DEV_MODE:
+        return None
+
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Missing bearer token."}), 403
+
+    token = auth_header.split("Bearer ")[1].strip()
+    try:
+        claims = google_id_token.verify_oauth2_token(
+            token, google_requests.Request(), audience=TASK_HANDLER_BASE_URL
+        )
+    except ValueError as exc:
+        return jsonify({"error": f"Invalid OIDC token: {exc}"}), 403
+
+    if (
+        claims.get("email") != TASKS_SERVICE_ACCOUNT
+        or not claims.get("email_verified")
+    ):
+        return jsonify({"error": "Unrecognized caller."}), 403
+
+    return None
 
 
 def enqueue_process_document(doc_id: str, trigger: str) -> str:
@@ -78,7 +133,9 @@ def enqueue_process_document(doc_id: str, trigger: str) -> str:
         # rather than silently dropped (that was the whole F2 bug).
         import threading
 
-        print("[TASKS] queue not configured — inline dispatch")
+        log.warning("Queue not configured — inline dispatch", extra={"event": {
+            "doc_id": doc_id, "trigger": trigger,
+        }})
 
         def _run():
             try:
@@ -117,11 +174,14 @@ def enqueue_process_document(doc_id: str, trigger: str) -> str:
     return "queue"
 
 
-def run_document_processing(doc_id: str, trigger: str) -> str:
+def run_document_processing(doc_id: str, trigger: str, attempt: int = 0) -> str:
     """
     Shared processing core used by both the task handler and the local
     thread fallback. Returns a terminal-or-transient outcome string:
     "ready" | "pending_review" | "error" | "missing".
+
+    `attempt` counts PRIOR deliveries and is passed through to lineage;
+    it defaults to 0 so existing callers are untouched.
 
     Infra exceptions (Firestore read, Storage download) are left to
     propagate — the caller decides how to turn that into a retry.
@@ -144,6 +204,8 @@ def run_document_processing(doc_id: str, trigger: str) -> str:
             uid=doc["owner_id"],
             file_name=doc["file_name"],
             doc_id=doc_id,
+            trigger=trigger,
+            attempt=attempt,
         )
 
     # "upload" / "backfill" — re-read raw bytes from Storage.
@@ -157,6 +219,8 @@ def run_document_processing(doc_id: str, trigger: str) -> str:
         file_name=doc["file_name"],
         doc_id=doc_id,
         mimetype=mimetype,
+        trigger=trigger,
+        attempt=attempt,
     )
 
 
@@ -169,24 +233,9 @@ def process_document_task():
     gate and MUST run before anything else in this handler.
     """
     # ── 1. Verify the request came from the queue's service account ────
-    if not DEV_MODE:
-        auth_header = request.headers.get("Authorization", "")
-        if not auth_header.startswith("Bearer "):
-            return jsonify({"error": "Missing bearer token."}), 403
-
-        token = auth_header.split("Bearer ")[1].strip()
-        try:
-            claims = google_id_token.verify_oauth2_token(
-                token, google_requests.Request(), audience=TASK_HANDLER_BASE_URL
-            )
-        except ValueError as exc:
-            return jsonify({"error": f"Invalid OIDC token: {exc}"}), 403
-
-        if (
-            claims.get("email") != TASKS_SERVICE_ACCOUNT
-            or not claims.get("email_verified")
-        ):
-            return jsonify({"error": "Unrecognized caller."}), 403
+    denied = _verify_oidc(request)
+    if denied:
+        return denied
 
     # ── 2. Parse the body ────────────────────────────────────────────
     body = request.get_json(silent=True) or {}
@@ -204,9 +253,12 @@ def process_document_task():
 
     # ── 3. Run the pipeline; classify the outcome ───────────────────
     try:
-        outcome = run_document_processing(doc_id, trigger)
+        outcome = run_document_processing(doc_id, trigger, attempt=retry_count)
     except Exception as exc:
-        print(f"[TASKS] processing raised for {doc_id} (attempt {retry_count}): {exc}")
+        log.warning("Processing raised", extra={"event": {
+            "doc_id": doc_id, "trigger": trigger,
+            "attempt": retry_count, "error": str(exc),
+        }})
         if is_final_attempt:
             # Infra failure exhausted retries — a doc must never strand
             # in a non-terminal status forever. This IS the DLQ record.
@@ -218,8 +270,65 @@ def process_document_task():
         # not overwrite it with a generic "task" stage. The pipeline
         # never raises on its own failures (it catches internally), so
         # detection has to happen on the return value, not an exception.
-        print(f"[TASKS] {doc_id} outcome=error (attempt {retry_count})")
+        log.info("Task outcome", extra={"event": {
+            "doc_id": doc_id, "trigger": trigger,
+            "outcome": outcome, "attempt": retry_count,
+        }})
         return jsonify({"doc_id": doc_id, "trigger": trigger, "outcome": outcome}), 500
 
-    print(f"[TASKS] {doc_id} outcome={outcome} (attempt {retry_count})")
+    log.info("Task outcome", extra={"event": {
+        "doc_id": doc_id, "trigger": trigger,
+        "outcome": outcome, "attempt": retry_count,
+    }})
     return jsonify({"doc_id": doc_id, "trigger": trigger, "outcome": outcome}), 200
+
+
+@tasks_bp.route("/reconcile-stalled", methods=["POST"])
+def reconcile_stalled_task():
+    """
+    Cloud Scheduler target (*/15). Closes the one honest gap in the state
+    machine: a container killed between retries leaves a doc non-terminal
+    forever and nothing notices.
+
+    Deliberate fan-out — one stalled doc produces its own
+    document_processing_failed (from mark_document_error) AND contributes
+    to one stalled_documents_found summary. The per-doc events are the
+    audit trail; the summary is the alert. Do not "fix" this.
+    """
+    denied = _verify_oidc(request)
+    if denied:
+        return denied
+
+    stalled = find_stalled_documents(STALLED_AFTER_MINUTES)
+
+    for record in stalled:
+        doc_id = record["doc_id"]
+        status = record["status"]
+        mark_document_error(
+            doc_id,
+            "stalled",
+            f"Non-terminal ('{status}') for over {STALLED_AFTER_MINUTES} min",
+        )
+        # A stuck run wrote no record at its terminal point, so without
+        # this the SLO denominator is survivor-biased toward compliance.
+        # The original trigger is unknowable here; "upload" is the only
+        # honest default.
+        run = PipelineRun(doc_id, record["file_name"], "upload", 0)
+        run.finish(
+            "stalled",
+            error_stage="stalled",
+            error_message=f"Non-terminal ('{status}') for over {STALLED_AFTER_MINUTES} min",
+        )
+
+    if stalled:
+        log.error("Stalled documents found", extra={"event": {
+            "event_type": "stalled_documents_found",
+            "count": len(stalled),
+            "doc_ids": [r["doc_id"] for r in stalled],
+        }})
+    else:
+        log.info("No stalled documents", extra={"event": {
+            "threshold_minutes": STALLED_AFTER_MINUTES,
+        }})
+
+    return jsonify({"stalled": len(stalled)}), 200
