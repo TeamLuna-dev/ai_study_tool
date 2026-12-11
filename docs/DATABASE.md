@@ -16,7 +16,8 @@
    - [rooms/shared-documents (subcollection)](#subcollection-roomsroomiidshared-documents)
 5. [sessions](#4-sessions)
 6. [user_stats](#5-user_stats)
-7. [Collection Relationships](#collection-relationships)
+7. [pipeline_runs](#6-pipeline_runs)
+8. [Collection Relationships](#collection-relationships)
 
 ---
 
@@ -31,6 +32,7 @@
 | `rooms/{roomId}/shared-documents` | Subcollection — documents shared into a room |
 | `sessions` | A single Q&A, quiz, or summary session |
 | `user_stats` | Nightly-precomputed topic performance, reverse-ETL'd from BigQuery |
+| `pipeline_runs` | One lineage record per document-processing attempt |
 
 ---
 
@@ -63,7 +65,8 @@
 | `storageUrl` | `string` | Public (or signed) download URL from Firebase Storage |
 | `storagePath` | `string` | Internal path in the Storage bucket (e.g. `documents/{uid}/lecture-notes.pdf`) |
 | `uploadedAt` | `timestamp` | When the file was uploaded (server timestamp) |
-| `status` | `string` | Processing state: `processing` → `ready` or `error` |
+| `status` | `string` | Processing state — see the two-track lifecycle below |
+| `statusUpdatedAt` | `timestamp` | When `status` last changed (server timestamp). Written by every status update; the ingestion SLO and the stalled-doc reconciler both read it. Absent on pre-DE-4 documents, which fall back to `uploadedAt` |
 | `vectorIds` | `string[]` | IDs of the Qdrant vectors generated from this document |
 | `roomId` | `string \| null` | Set to a `roomId` when shared into a room; `null` if private |
 
@@ -150,6 +153,49 @@ block here and denies by default.
 
 ---
 
+## 6. `pipeline_runs`
+
+**Path:** `pipeline_runs/{autoId}`
+**Purpose:** One lineage record per document-processing attempt (DE-4 /
+D8) — trigger, per-stage durations, chunk/vector counts, outcome and
+error. This is the pipeline's lineage and the source of its per-stage
+performance numbers. See `backend/observability/README.md`.
+
+| Field | Type | Description |
+|---|---|---|
+| `docId` | `string` | The `documents` id this run processed |
+| `fileName` | `string` | Original file name as uploaded |
+| `trigger` | `string` | One of: `upload`, `ocr_confirm`, `backfill` |
+| `attempt` | `number` | PRIOR delivery attempts; `0` on first delivery |
+| `outcome` | `string` | One of: `ready`, `pending_review`, `error`, `stalled` |
+| `stages` | `map` | `{stageKey: milliseconds}` — keys from the *status* vocabulary (`extracting`, `embedding`, `storing`) |
+| `errorStage` | `string \| null` | Failure vocabulary: `extraction`, `embedding`, `storage`, `quality`, `stalled`, `task` |
+| `errorMessage` | `string \| null` | Human-readable failure description |
+| `chunkCount` | `number \| null` | Chunks that passed the quality gate |
+| `vectorCount` | `number \| null` | Vectors written to Qdrant |
+| `startedAt` | `timestamp` | Timezone-aware run start |
+| `finishedAt` | `timestamp` | Server timestamp at the terminal outcome |
+| `durationMs` | `number` | Total wall clock for the run; always ≥ `sum(stages)` |
+
+The two stage vocabularies differ on purpose: `stages` keys match the
+`documents.status` values the frontend subscribes to, while `errorStage`
+matches `mark_document_error`'s failure names, which are rendered to
+users. Do not unify them.
+
+Written only by the pipeline via `backend/observability/lineage.py`
+(Admin SDK, which bypasses Security Rules). No client ever reads or
+writes this collection, and `firestore.rules` needs no change for it:
+the rules file has no match block here and denies by default — the same
+precedent verified for `user_stats` in DE-6.
+
+One record is written per run, at the terminal outcome. A container
+killed mid-run therefore leaves no record at all; the stuck-document
+reconciler writes an `outcome: "stalled"` record so the SLO denominator
+stays honest. One image or audio document produces at least two records
+(`pending_review`, then the `ocr_confirm` run).
+
+---
+
 ## Collection Relationships
 
 ```
@@ -184,5 +230,10 @@ users/{uid}
 
 - **Sample data** — All documents created by `init_firestore_schema.py` use IDs starting with `sample-`. Delete them once you have real data or write a cleanup script.
 - **Timestamps** — Always use `SERVER_TIMESTAMP` from the Admin SDK (or `serverTimestamp()` from the client SDK) so timestamps are authoritative and timezone-safe.
-- **Status lifecycle** — Both `documents.status` and `shared-documents.status` follow: `processing` → `ready` (or `error`). Never query a document for AI features until `status === "ready"`.
+- **Status lifecycle** — `documents.status` follows two tracks (`backend/embeddings/pipeline.py`):
+  - PDF/DOCX/PPTX: `processing` → `extracting` → `embedding` → `storing` → `ready`
+  - Image/audio: `processing` → `extracting` → `pending_review` → *(user confirms the OCR text / transcript)* → `embedding` → `storing` → `ready`
+  - `error` is reachable from any stage, with `error.stage` naming which one.
+
+  `pending_review` is **intermediate**, not a terminal alternative to `ready` — processing resumes once the user confirms. It counts as terminal only for SLO purposes, since it waits on a human. Never query a document for AI features until `status === "ready"`. `shared-documents.status` has its own writer and its own simpler lifecycle — see that subcollection's table.
 - **Qdrant IDs** — `vectorIds` is managed entirely by the backend PDF-processing pipeline. Frontend code should never read or write this field directly.
