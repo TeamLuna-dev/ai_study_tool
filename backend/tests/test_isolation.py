@@ -5,10 +5,13 @@ the guard's own message, so an outside sandbox can't pass them.
 """
 
 import os
+import socket
 import sys
 from unittest.mock import patch
 
 import google.auth
+import grpc
+import grpc.aio
 import pytest
 import requests
 from dotenv import load_dotenv
@@ -32,7 +35,17 @@ testEnv = {
     "GOOGLE_VISION_API_KEY": "test-not-a-key",
     "QDRANT_API_KEY": "test-not-a-key",
     "TASKS_QUEUE": "",
+    # "api" from .env would call a paid service
+    "CHUNKING_STRATEGY": "character",
 }
+localAddress = ("127.0.0.1", 1)
+localTarget = "127.0.0.1:1"
+
+
+# Socket methods need a real socket to be called on
+def callSocket(methodName):
+    with socket.socket() as testSocket:
+        getattr(testSocket, methodName)(localAddress)
 
 
 # Imports resolve to the stand-ins, not real clients
@@ -75,14 +88,49 @@ def test_firestore_read_is_blocked():
         project="test-project", credentials=AnonymousCredentials()
     )
 
+    # No retries, so a missing guard fails instead of hanging
     with pytest.raises(RuntimeError, match=blockedMessage):
-        client.collection("users").document("test").get()
+        client.collection("users").document("test").get(
+            retry=None, timeout=5
+        )
 
 
 # Plain HTTP goes through the socket layer
 def test_http_request_is_blocked():
     with pytest.raises(RuntimeError, match=blockedMessage):
         requests.get("http://example.com", timeout=1)
+
+
+# One case per guard, so a missing one can't go unnoticed
+@pytest.mark.parametrize("callGuarded", [
+    pytest.param(lambda: callSocket("connect"), id="connect"),
+    pytest.param(lambda: callSocket("connect_ex"), id="connect_ex"),
+    pytest.param(
+        lambda: socket.getaddrinfo(*localAddress), id="getaddrinfo"
+    ),
+    pytest.param(
+        lambda: grpc.secure_channel(
+            localTarget, grpc.ssl_channel_credentials()
+        ),
+        id="secure_channel",
+    ),
+    pytest.param(
+        lambda: grpc.insecure_channel(localTarget), id="insecure_channel"
+    ),
+    pytest.param(
+        lambda: grpc.aio.secure_channel(
+            localTarget, grpc.ssl_channel_credentials()
+        ),
+        id="aio_secure_channel",
+    ),
+    pytest.param(
+        lambda: grpc.aio.insecure_channel(localTarget),
+        id="aio_insecure_channel",
+    ),
+])
+def test_guarded_call_is_blocked(callGuarded):
+    with pytest.raises(RuntimeError, match=blockedMessage):
+        callGuarded()
 
 
 # A developer's .env must not replace the test values

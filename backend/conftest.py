@@ -42,6 +42,8 @@ os.environ.update({
     "QDRANT_API_KEY": "test-not-a-key",
     # Empty means "no queue"
     "TASKS_QUEUE": "",
+    # "api" from .env would call a paid service
+    "CHUNKING_STRATEGY": "character",
 })
 
 
