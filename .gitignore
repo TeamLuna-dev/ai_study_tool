@@ -81,3 +81,7 @@ star.de3.ingestion.md
 star.de5.warehouse.md
 
 .claude
+# DE-4 working docs (local only)
+docs/de.4.findings.md
+docs/de.4.prompt.md
+docs/star.resume.md
