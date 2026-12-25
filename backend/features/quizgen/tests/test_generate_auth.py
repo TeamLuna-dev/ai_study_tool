@@ -12,7 +12,11 @@ from flask import Flask
 
 import features.quizgen.routes as routes
 from features.quizgen.routes import quiz_bp
+import features.summarizer.firestore as summarizerFirestore
 from features.summarizer.firestore import DocumentNotFoundError
+
+# Keep the real lookup; the fakes fixture replaces the route's copy
+realLookup = summarizerFirestore.get_document_metadata
 
 VALID_QUIZ = {
     "questions": [
@@ -105,16 +109,32 @@ def test_someone_elses_document_is_404_and_nothing_called(client, fakes):
     fakes.ai.assert_not_called()
 
 
-def test_missing_and_foreign_documents_look_identical(client, fakes):
-    # The real lookup raises the same message for both cases
-    fakes.ownership.side_effect = DocumentNotFoundError(NOT_FOUND_MSG)
+def _fakeDb(snap):
+    db = MagicMock()
+    db.collection.return_value.document.return_value.get.return_value = snap
+    return db
 
-    with _signedIn():
-        foreign = client.post("/api/quiz/generate", json={"doc_id": "doc-1"})
-        missing = client.post("/api/quiz/generate", json={"doc_id": "doc-1"})
 
-    assert foreign.status_code == missing.status_code == 404
-    assert foreign.get_data() == missing.get_data()
+def test_missing_and_foreign_documents_look_identical(client, fakes, monkeypatch):
+    # Use the real ownership lookup so a message difference would show
+    monkeypatch.setattr(routes, "get_document_metadata", realLookup)
+    missing = SimpleNamespace(exists=False)
+    foreign = SimpleNamespace(
+        exists=True, to_dict=lambda: {"ownerId": "someone-else"})
+    responses = []
+
+    with _signedIn("user-abc"):
+        for snap in (missing, foreign):
+            monkeypatch.setattr(
+                summarizerFirestore, "_get_db", lambda snap=snap: _fakeDb(snap))
+            responses.append(
+                client.post("/api/quiz/generate", json={"doc_id": "doc-1"}))
+
+    missingRes, foreignRes = responses
+    assert missingRes.status_code == foreignRes.status_code == 404
+    assert missingRes.get_data() == foreignRes.get_data()
+    fakes.qdrant.assert_not_called()
+    fakes.ai.assert_not_called()
 
 
 def test_neither_notes_nor_doc_id_is_400(client, fakes):
