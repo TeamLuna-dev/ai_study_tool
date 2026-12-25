@@ -141,9 +141,11 @@ export function QuizPage() {
     setLoadingGen(true);
 
     try {
+      // server needs the login token to authorize generation
+      const idToken = user ? await user.getIdToken() : null;
       const newQuiz = inputMode === "docs"
-        ? await generateQuiz({ docId: selectedDocId, questionCount })
-        : await generateQuiz({ notes, questionCount });
+        ? await generateQuiz({ docId: selectedDocId, questionCount, idToken })
+        : await generateQuiz({ notes, questionCount, idToken });
       // resets the quiz UI
 
       setQuiz(newQuiz);
