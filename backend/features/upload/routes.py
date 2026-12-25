@@ -187,7 +187,17 @@ def save_ocr_text(doc_id):
     if not body or "text" not in body:
         return jsonify({"error": "Request body must include a 'text' field."}), 400
 
-    from .firebase_storage import store_ocr_text, mark_document_error
+    from .firebase_storage import (
+        store_ocr_text,
+        mark_document_error,
+        get_document_for_processing,
+    )
+
+    # Missing and foreign docs get one identical 404 (no id probing).
+    doc = get_document_for_processing(doc_id)
+    if doc is None or doc["owner_id"] != uid:
+        return jsonify({"error": "Document not found."}), 404
+
     # Write BEFORE enqueue — the task handler reads ocr_text back from
     # Firestore, so a redelivered task always sees this exact confirmation.
     store_ocr_text(doc_id, body["text"])
