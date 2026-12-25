@@ -29,7 +29,7 @@ export async function getSessionSummary(idToken) {
   return data;
 }
 
-export async function generateQuiz({ notes, docId, questionCount = 5 } = {}) {
+export async function generateQuiz({ notes, docId, questionCount = 5, idToken } = {}) {
   if (!notes && !docId) {
     throw new Error("Provide either notes or docId.");
   }
@@ -38,7 +38,11 @@ export async function generateQuiz({ notes, docId, questionCount = 5 } = {}) {
 
   const res = await fetch(`${API_BASE_URL}/quiz/generate`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      // uid comes from this token server-side, never from the body
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
     body: JSON.stringify(body),
   });
 

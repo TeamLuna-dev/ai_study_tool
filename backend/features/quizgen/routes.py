@@ -14,6 +14,7 @@ from qdrant_client.models import Filter, FieldCondition, MatchValue, PayloadSche
 from embeddings.qdrant_store import get_client, COLLECTION_NAME
 from .service import generate_adaptive_quiz
 from features.upload.auth import verify_firebase_token
+from features.summarizer.firestore import get_document_metadata, DocumentNotFoundError
 from features.progress.services import save_quiz_attempt
 from models.events import QuizAttemptEvent
 
@@ -30,6 +31,11 @@ def quiz_health():
 
 @quiz_bp.post("/generate")
 async def generate_quiz():
+    # Login first: no token means no Qdrant or AI spend
+    uid, auth_error = verify_firebase_token(request)
+    if auth_error:
+        return jsonify({"error": auth_error}), 401
+
     data = request.get_json(silent=True) or {}
     # read notes and doc_id from request, stripping whitespace and defaulting to empty string if not provided
     notes = (data.get("notes") or "").strip()
@@ -43,6 +49,12 @@ async def generate_quiz():
 
     try:
         if doc_id:
+            # Same 404 for missing and foreign docs hides existence
+            try:
+                get_document_metadata(doc_id, uid)
+            except DocumentNotFoundError as e:
+                return jsonify({"error": str(e)}), 404
+
             client = get_client()
 
             # Safe to try; if already exists, the exception will be handled below
