@@ -1,24 +1,86 @@
 """
 conftest.py
-Root-level pytest fixture setup, loaded before any test module import.
+Keeps backend tests away from live services. pytest imports this
+rootdir file before any test module, so everything here runs first.
+Three layers, whatever credentials the computer has:
 
-DEV_MODE now defaults to false (safe-by-default, DE-2). features/upload/auth.py
-reads it exactly once at first import, and pytest's collection order can import
-that module (transitively, via another blueprint) before a test file gets a
-chance to set os.environ itself — so a per-file env write can land too late.
-Setting it here, in the rootdir conftest that pytest always imports first,
-guarantees the dev-mode default is in place before any auth import freezes it.
+1. Environment: test values are assigned outright. load_dotenv()
+   never replaces an existing variable, so .env can't undo them.
+2. Firebase: a fake stands in for security.firebase_admin_config,
+   which would otherwise connect as soon as it is imported. Using
+   its db or bucket raises an error until a test patches it.
+3. Network: Python socket and gRPC channel calls raise an error.
 
-FIREBASE_STORAGE_BUCKET is required by security/firebase_admin_config.py at
-import time, regardless of DEV_MODE — features/progress/routes.py and
-services.py import it unconditionally. Any bare-Flask-app test suite that
-doesn't go through create_app() (which loads it from .env) needs this set
-before collection. Same fix already existed scoped to one test directory
-(features/quizgen/tests/conftest.py, from DE-1); centralizing it here covers
-every test directory instead of needing a copy in each one.
+DEV_MODE defaults to false in production code (safe by default).
+features/upload/auth.py reads it exactly once at first import, and
+collection order can import that module (through a blueprint) before
+a test file can set os.environ itself. So it is set here.
 """
 
 import os
+import socket
+import sys
+import types
 
-os.environ.setdefault("DEV_MODE", "true")
-os.environ.setdefault("FIREBASE_STORAGE_BUCKET", "test-bucket.appspot.com")
+import grpc
+import grpc.aio
+
+import security
+
+# Plain assignment so shell and .env values never win
+os.environ.update({
+    "DEV_MODE": "true",
+    "FIREBASE_STORAGE_BUCKET": "test-bucket.appspot.com",
+    "FIREBASE_SERVICE_ACCOUNT_JSON": "",
+    # Missing file makes Google's login lookup fail loudly
+    "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/test-credentials.json",
+    "QDRANT_URL": "http://127.0.0.1:1",
+    "OPEN_AI_EMBEDDINGS_KEY": "test-not-a-key",
+    "ANTHROPIC_LUNA_KEY": "test-not-a-key",
+    "UNSTRUCTURED_API_KEY": "test-not-a-key",
+    "GOOGLE_VISION_API_KEY": "test-not-a-key",
+    "QDRANT_API_KEY": "test-not-a-key",
+    # Empty means "no queue"
+    "TASKS_QUEUE": "",
+    # "api" from .env would call a paid service
+    "CHUNKING_STRATEGY": "character",
+})
+
+
+# Fails on first use so an unpatched call is obvious
+class UnpatchedService:
+    def __init__(self, serviceName):
+        self._serviceName = serviceName
+
+    def __getattr__(self, attrName):
+        # mock.patch probes private names and expects this
+        if attrName.startswith("_"):
+            raise AttributeError(attrName)
+        raise RuntimeError(
+            f"Test touched {self._serviceName}.{attrName}; "
+            f"patch {self._serviceName} in this test"
+        )
+
+
+# Installed up front so the real module never executes
+fakeConfig = types.ModuleType("security.firebase_admin_config")
+fakeConfig.db = UnpatchedService("db")
+fakeConfig.bucket = UnpatchedService("bucket")
+sys.modules[fakeConfig.__name__] = fakeConfig
+security.firebase_admin_config = fakeConfig
+
+
+def blockNetwork(*args, **kwargs):
+    raise RuntimeError("Network is blocked in tests")
+
+
+# Catches HTTP clients, which all go through Python sockets
+socket.socket.connect = blockNetwork
+socket.socket.connect_ex = blockNetwork
+socket.getaddrinfo = blockNetwork
+
+# gRPC (Firestore, Vision) bypasses Python sockets
+grpc.secure_channel = blockNetwork
+grpc.insecure_channel = blockNetwork
+grpc.aio.secure_channel = blockNetwork
+grpc.aio.insecure_channel = blockNetwork
