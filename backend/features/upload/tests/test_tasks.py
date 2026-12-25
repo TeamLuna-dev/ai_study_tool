@@ -283,9 +283,11 @@ def test_upload_route_enqueue_failure_still_201(
 
 @patch("features.upload.tasks.enqueue_process_document")
 @patch("features.upload.firebase_storage.store_ocr_text")
+@patch("features.upload.firebase_storage.get_document_for_processing")
 @patch("features.upload.routes.verify_firebase_token")
-def test_ocr_route_enqueues_ocr_confirm_trigger(mock_auth, mock_store, mock_enqueue):
+def test_ocr_route_enqueues_ocr_confirm_trigger(mock_auth, mock_get_doc, mock_store, mock_enqueue):
     mock_auth.return_value = ("user-1", None)
+    mock_get_doc.return_value = {"owner_id": "user-1"}
 
     app = create_app()
     app.config["TESTING"] = True
@@ -301,9 +303,11 @@ def test_ocr_route_enqueues_ocr_confirm_trigger(mock_auth, mock_store, mock_enqu
 @patch("features.upload.tasks.enqueue_process_document")
 @patch("features.upload.firebase_storage.mark_document_error")
 @patch("features.upload.firebase_storage.store_ocr_text")
+@patch("features.upload.firebase_storage.get_document_for_processing")
 @patch("features.upload.routes.verify_firebase_token")
-def test_ocr_route_enqueue_failure_returns_502(mock_auth, mock_store, mock_mark, mock_enqueue):
+def test_ocr_route_enqueue_failure_returns_502(mock_auth, mock_get_doc, mock_store, mock_mark, mock_enqueue):
     mock_auth.return_value = ("user-1", None)
+    mock_get_doc.return_value = {"owner_id": "user-1"}
     mock_enqueue.side_effect = RuntimeError("queue unavailable")
 
     app = create_app()
